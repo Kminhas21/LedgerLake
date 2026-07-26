@@ -31,9 +31,12 @@ type ReorgEvent struct {
 	// store.MarkOrphaned(ev.CommonAncestor+1, ev.OldTip) using *this*
 	// event will under-orphan any fork deeper than one block, because
 	// CommonAncestor here is always NewTip-1 regardless of true depth.
-	// Task 6's EventSink should run new blocks through ReorgDetector
-	// (which does inspect stored history) and use *its* ReorgEvent for
-	// any MarkOrphaned call, not this hardcoded one.
+	// Task 6's EventSink should run new blocks through ReorgDetector —
+	// which walks the new fork block by block, following parent hashes,
+	// until it reaches a block both chains provably share — and use *its*
+	// ReorgEvent for any MarkOrphaned call, not this hardcoded one.
+	// NewReorgDetector needs a chain.BlockFetcher for that walk; *Client
+	// already satisfies it.
 	CommonAncestor uint64
 	Depth          int
 	DetectedAt     time.Time

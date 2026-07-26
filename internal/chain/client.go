@@ -122,6 +122,23 @@ func (c *Client) BlockByNumber(ctx context.Context, n uint64) (*Block, error) {
 	return headerToBlock(h)
 }
 
+// BlockByHash returns the block header with the given hash.
+//
+// Unlike BlockByNumber, this is a stable question: a height near the chain
+// tip can point at a different block from one moment to the next, but a
+// hash names exactly one block on exactly one fork. That is what makes it
+// the right primitive for walking back through a reorg (see
+// ReorgDetector.findCommonAncestor). A node that has never seen the fork
+// we are asking about answers "not found" — a loud, honest failure —
+// rather than handing back whatever it currently has at that height.
+func (c *Client) BlockByHash(ctx context.Context, hash string) (*Block, error) {
+	h, err := c.http.HeaderByHash(ctx, common.HexToHash(hash))
+	if err != nil {
+		return nil, fmt.Errorf("chain: block %s: %w", hash, err)
+	}
+	return headerToBlock(h)
+}
+
 // Logs fetches Uniswap V3 Swap event logs emitted by the pool at addr
 // between fromBlock and toBlock (both inclusive). It filters at the RPC
 // level using SwapEventTopic so the node only returns Swap logs, not

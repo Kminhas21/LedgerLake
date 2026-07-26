@@ -2,46 +2,77 @@ package chain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
 
-// BlockFetcher is the minimal capability ReorgDetector needs beyond its
-// own in-memory ring: the ability to ask the chain directly for the
-// block at a given height.
+// Sentinel errors returned by CheckAncestor. They exist so a caller can
+// tell the three very different failure modes apart with errors.Is,
+// instead of matching on message text:
 //
-// A single incoming block only ever tells the detector about its own
-// immediate parent (one hash, one height). Verifying a common ancestor
-// more than one level back — the normal shape of a multi-block reorg
-// delivered as a bare new tip, with no intermediate blocks ever shown to
-// the detector — requires fetching the new fork's actual blocks and
-// comparing hashes against recorded history, not computing an answer by
-// subtraction. *Client already has a BlockByNumber method with this
-// exact shape, so it satisfies this interface unchanged.
+//   - ErrChainGap is *advisory*. The detector has history, but nothing
+//     recorded at this block's parent height, so it could not verify that
+//     the chain is continuous. It has already recorded the block and made
+//     forward progress; a caller should log this and carry on.
+//   - ErrNoCommonAncestor is *fatal for this reorg*. A reorg was detected
+//     but no common ancestor could be verified — the fork is deeper than
+//     the tracked window, or recorded history has a hole below the fork
+//     point. Nothing may be orphaned on the strength of a guess.
+//   - ErrFetchBlock is *fatal and probably transient*. Asking the chain
+//     for a block on the new fork failed, or the answer failed its
+//     provenance checks. Retrying may work; acting on it must not.
+var (
+	ErrChainGap         = errors.New("chain: reorg: gap in recorded history")
+	ErrNoCommonAncestor = errors.New("chain: reorg: no verified common ancestor")
+	ErrFetchBlock       = errors.New("chain: reorg: block fetch failed")
+)
+
+// defaultFetchTimeout bounds a single BlockByHash call during an ancestor
+// walk. Without it, one unresponsive node could hold the caller's head
+// loop for as many round trips as the lookback allows.
+const defaultFetchTimeout = 5 * time.Second
+
+// BlockFetcher is the minimal capability ReorgDetector needs beyond its
+// own in-memory ring: the ability to ask the chain for a specific block,
+// *by hash*.
+//
+// By hash, not by height, and that distinction is the whole point. A
+// height is not a stable identifier near the chain tip — the block sitting
+// at height N can change the moment the chain reorganizes, and an HTTP
+// request may well land on a different node than the one that pushed us
+// the new head, with a slightly different view of which fork is canonical.
+// A hash identifies exactly one block on exactly one fork, forever. Asking
+// for a hash we already derived from a block we trust is what makes each
+// fetched block *provably* part of the chain we are walking, rather than
+// something that merely happens to sit at the right height.
+//
+// This mirrors what production indexers do: go-ethereum's own reorg
+// handler steps back with GetHeader(head.ParentHash, ...), and Ponder's
+// realtime reorg reconciliation walks with eth_getBlockByHash on the
+// running parent hash.
 type BlockFetcher interface {
-	BlockByNumber(ctx context.Context, n uint64) (*Block, error)
+	BlockByHash(ctx context.Context, hash string) (*Block, error)
 }
 
 var _ BlockFetcher = (*Client)(nil)
 
 // ReorgDetector maintains a bounded, in-memory ring of the most recently
 // seen blocks (keyed by height) and uses it, together with a BlockFetcher,
-// to find the true, verified common ancestor when the chain has
-// reorganized.
+// to find the last block that the old and new chains provably agree on
+// when the chain has reorganized.
 //
-// The ring is intentionally bounded to maxLookback entries, and the walk
-// back through fetched blocks (see CheckAncestor) is bounded the same
-// way. A reorg that reaches back further than that is either an
-// extraordinarily deep reorganization (essentially unheard of on a real
-// chain, and a sign something is very wrong upstream) or evidence that
-// this detector's history is simply incomplete (e.g. it was just
-// started). Either way, guessing at a common ancestor we have not
-// verified would silently corrupt the index, so CheckAncestor fails
-// loudly instead of picking one.
+// The ring is bounded to maxLookback entries and the ancestor walk is
+// bounded the same way. A reorg reaching back further than that is either
+// an extraordinarily deep reorganization (a sign something is very wrong
+// upstream) or evidence that this detector's own history is incomplete.
+// Either way, guessing at a common ancestor would silently corrupt the
+// index, so the walk fails loudly instead of picking one.
 type ReorgDetector struct {
-	knownBlocks map[uint64]*Block
-	maxLookback int
-	fetcher     BlockFetcher
+	knownBlocks  map[uint64]*Block
+	maxLookback  int
+	fetcher      BlockFetcher
+	fetchTimeout time.Duration
 }
 
 // nowFunc is a seam so tests can control ReorgEvent.DetectedAt without
@@ -49,24 +80,19 @@ type ReorgDetector struct {
 var nowFunc = time.Now
 
 // NewReorgDetector creates a detector that keeps the last maxLookback
-// blocks in memory and uses fetcher to verify a common ancestor when the
-// ring alone isn't enough. maxLookback <= 0 falls back to 64 blocks,
-// which is generous for Base: reorgs on an L2 that periodically anchors
-// to Ethereum are not expected to run anywhere near that deep.
-//
-// Deliberately not the brief's original signature (context.Context, an
-// unused interface{} "store" param): this detector is a pure in-memory
-// structure with nothing to do at construction time beyond holding onto
-// fetcher, so a constructor that takes a context it never uses would be
-// misleading.
+// blocks in memory and uses fetcher to walk the new fork when the ring
+// alone isn't enough. maxLookback <= 0 falls back to 64 blocks, which is
+// generous for Base: reorgs on an L2 that anchors to Ethereum are not
+// expected to run anywhere near that deep.
 func NewReorgDetector(fetcher BlockFetcher, maxLookback int) *ReorgDetector {
 	if maxLookback <= 0 {
 		maxLookback = 64
 	}
 	return &ReorgDetector{
-		knownBlocks: make(map[uint64]*Block),
-		maxLookback: maxLookback,
-		fetcher:     fetcher,
+		knownBlocks:  make(map[uint64]*Block),
+		maxLookback:  maxLookback,
+		fetcher:      fetcher,
+		fetchTimeout: defaultFetchTimeout,
 	}
 }
 
@@ -76,8 +102,8 @@ func NewReorgDetector(fetcher BlockFetcher, maxLookback int) *ReorgDetector {
 // Eviction is computed from the ring's actual maximum height (via
 // currentTip), not from b.Number alone: keying eviction off "just this
 // call's block height" would let older, higher entries linger forever
-// whenever blocks are recorded out of ascending order (e.g. a stray old
-// height arriving after a much higher tip), growing the ring unbounded.
+// whenever blocks are recorded out of ascending order, growing the ring
+// unbounded.
 //
 // Deleting map entries while ranging over that same map is well-defined
 // in Go — an entry removed mid-range is simply not produced by later
@@ -88,14 +114,14 @@ func (r *ReorgDetector) RecordBlock(b *Block) {
 	tip, _ := r.currentTip() // safe: the ring is non-empty now (we just inserted b)
 	lookback := uint64(r.maxLookback)
 	if tip <= lookback {
-		// The chain isn't even maxLookback blocks old yet, so nothing
-		// can be old enough to evict. Checking this first also avoids
-		// an underflowing subtraction for small tip values.
+		// The chain isn't even maxLookback blocks old yet, so nothing can
+		// be old enough to evict. Checking this first also avoids an
+		// underflowing subtraction for small tip values.
 		return
 	}
-	// Retain heights [tip-lookback, tip] — lookback+1 entries — so a
-	// reorg whose common ancestor is exactly lookback blocks behind the
-	// tip is still resolvable; anything older is evicted.
+	// Retain heights [tip-lookback, tip] — lookback+1 entries — so a reorg
+	// whose common ancestor is exactly lookback blocks behind the tip is
+	// still resolvable; anything older is evicted.
 	cutoff := tip - lookback - 1
 	for n := range r.knownBlocks {
 		if n <= cutoff {
@@ -119,90 +145,77 @@ func (r *ReorgDetector) currentTip() (uint64, bool) {
 }
 
 // CheckAncestor compares an incoming block b against the chain history
-// this detector has recorded, and reports whether the chain reorganized.
+// this detector has recorded and reports whether the chain reorganized.
 //
-// It first looks for one of two directly observable conflicts:
+// It looks for one of two directly observable conflicts:
 //
-//  1. Same-height replacement: we already have a block recorded at
-//     b.Number and it has a different hash than b — the most common
-//     reorg shape, and the one a naive "does the parent hash match"
-//     check misses entirely, because b's own parent link can still point
-//     at a perfectly valid, unchanged ancestor.
+//  1. Same-height replacement: something is already recorded at b.Number
+//     with a different hash. This is the shape a naive "does the parent
+//     hash match" check misses entirely, because b's own parent link can
+//     still point at a perfectly valid, unchanged ancestor.
 //  2. Parent mismatch: the block recorded at b.Number-1 has a different
 //     hash than the one b claims as its parent.
 //
-// Neither of those, by itself, says how deep the reorg goes. A single
-// block only carries one fact about the new fork — its own parent's
-// hash — so we cannot compute a deeper common ancestor by arithmetic;
-// doing that would be asserting a value we never verified. Instead,
-// findCommonAncestor walks backward, fetching the new fork's actual
-// block at each candidate height (via BlockFetcher) and comparing its
-// hash against what's recorded in the ring, until one matches. That
-// match is the verified common ancestor — never a guess.
-//
-// Everything recorded above the verified common ancestor — including
-// stale entries the detector never independently saw a replacement for
-// — is reported as orphaned via OldTip (the ring's current highest
-// height) and Depth. That is what lets a single call surface a reorg
-// deeper than one block even when only the bare new tip was ever
-// delivered.
+// Neither conflict, by itself, says how deep the reorg goes — b carries
+// exactly one fact about its own fork (its parent's hash), which speaks
+// only to height b.Number-1. findCommonAncestor does the rest by walking
+// both chains down in lockstep, so the height it returns is one where two
+// chained, verified hashes were compared and found equal — never a value
+// arrived at by subtraction, and never a value read off a block whose
+// membership in b's chain wasn't proven.
 func (r *ReorgDetector) CheckAncestor(ctx context.Context, b *Block) (*ReorgEvent, error) {
+	if b == nil {
+		return nil, fmt.Errorf("chain: reorg: nil block")
+	}
+
+	// A re-delivery of a block we already recorded is a no-op. Heads can
+	// legitimately arrive twice (a resubscribe replaying the tip, a caller
+	// retrying after a downstream error), and treating a duplicate as new
+	// is how a detector wedges: if the block previously raised an advisory
+	// gap error and the caller aborted on it, the caller's own tip never
+	// advanced, so it re-delivers the same block forever. Recognising it as
+	// already-known breaks that loop.
+	if existing, ok := r.knownBlocks[b.Number]; ok && existing.Hash == b.Hash {
+		return nil, nil
+	}
+
 	if b.Number == 0 {
 		// Genesis has no parent to compare against.
 		r.RecordBlock(b)
 		return nil, nil
 	}
 
-	existing, sameHeightExists := r.knownBlocks[b.Number]
-	sameHeightConflict := sameHeightExists && existing.Hash != b.Hash
-
-	parentHeight := b.Number - 1
-	parent, haveParent := r.knownBlocks[parentHeight]
+	_, sameHeightConflict := r.knownBlocks[b.Number] // a same-hash entry already returned above
+	parent, haveParent := r.knownBlocks[b.Number-1]
 	parentConflict := haveParent && parent.Hash != b.ParentHash
 
 	if !sameHeightConflict && !parentConflict {
 		var err error
 		if !haveParent {
-			// We have no record of b's immediate parent at all. If the
-			// ring is otherwise empty, that's just a cold start and is
-			// harmless. But if we DO have other history and still don't
-			// have this specific height, there's a genuine gap: nothing
-			// was ever recorded there to compare against, so a reorg
-			// hiding inside that gap would be invisible to us either
-			// way. Report that once rather than silently assuming
-			// "clean" — but see the RecordBlock call below for why this
-			// must not stop the ring from advancing.
+			// No record of b's immediate parent. With an empty ring that's
+			// just a cold start and is harmless. With other history present
+			// it is a genuine hole: nothing was ever recorded there to
+			// compare against, so a reorg hiding inside it would be
+			// invisible either way. Report it — advisory, not fatal — but
+			// record b regardless so the ring's tip still advances and the
+			// next block has something to compare against.
 			if _, ok := r.currentTip(); ok {
 				err = fmt.Errorf(
-					"chain: reorg: block %d has no recorded parent at height %d — cannot verify continuity with recorded history",
-					b.Number, parentHeight,
+					"%w: block %d has no recorded parent at height %d, continuity unverified",
+					ErrChainGap, b.Number, b.Number-1,
 				)
 			}
 		}
-		// Record regardless of whether continuity could be verified.
-		// An earlier version of this check returned before recording,
-		// which meant the ring's tip never advanced past the gap: every
-		// subsequent block failed the exact same check forever (e.g.
-		// after any downtime longer than the lookback window — nothing
-		// would ever get recorded again). Recording here means the gap
-		// is reported once, not hidden, but does not permanently wedge
-		// the detector: the very next block compares against b, which
-		// is now present.
 		r.RecordBlock(b)
 		return nil, err
 	}
 
-	commonAncestor, err := r.findCommonAncestor(ctx, b)
+	oldTip, _ := r.currentTip() // non-empty: a conflict implies a ring entry exists
+
+	commonAncestor, err := r.findCommonAncestor(ctx, b, oldTip)
 	if err != nil {
 		return nil, err
 	}
-
-	// oldTip is always >= commonAncestor here: commonAncestor was only
-	// accepted by findCommonAncestor because it matched an existing ring
-	// entry, and oldTip is defined as the ring's own maximum height — so
-	// no defensive fallback is needed (or reachable) for this
-	// subtraction.
-	oldTip, _ := r.currentTip()
 
 	ev := &ReorgEvent{
 		OldTip:         oldTip,
@@ -211,9 +224,9 @@ func (r *ReorgDetector) CheckAncestor(ctx context.Context, b *Block) (*ReorgEven
 		Depth:          int(oldTip - commonAncestor),
 		DetectedAt:     nowFunc(),
 	}
-	// Blocks above the common ancestor belonged to the abandoned fork;
-	// drop them so the ring reflects the new canonical chain instead of
-	// stale history from the fork that lost.
+	// Blocks above the common ancestor belonged to the abandoned fork; drop
+	// them so the ring reflects the new canonical chain rather than stale
+	// history from the fork that lost.
 	for k := commonAncestor + 1; k <= oldTip; k++ {
 		delete(r.knownBlocks, k)
 	}
@@ -221,60 +234,154 @@ func (r *ReorgDetector) CheckAncestor(ctx context.Context, b *Block) (*ReorgEven
 	return ev, nil
 }
 
-// findCommonAncestor walks backward from b's immediate parent height,
-// height by height, verifying at each step whether the new fork's actual
-// block there matches what this detector has recorded. It stops at the
-// first match — the highest height both chains provably agree on — or
-// fails once the walk exceeds maxLookback.
+// findCommonAncestor returns the highest height at which the chain we
+// recorded and the chain b belongs to provably carry the same block.
 //
-// At distance 1 (b's own parent, height b.Number-1), the new fork's hash
-// at that height is already known: it's b.ParentHash itself, by the
-// chain-protocol invariant that a block's parent is always exactly one
-// height below it. No fetch is needed there. Every distance beyond that
-// requires asking the chain directly (via BlockFetcher) what the new
-// fork's block at that height actually is, since b carries no
-// information about its grandparent or beyond.
-func (r *ReorgDetector) findCommonAncestor(ctx context.Context, b *Block) (uint64, error) {
+// It is the same two-pointer walk go-ethereum's own core/blockchain.go
+// reorg() uses: reduce both chains to a common height, then step both back
+// one height at a time until their hashes match. The essential property —
+// the one three earlier attempts at this function lacked — is that *both*
+// pointers move by following a parent link, never by looking up a height:
+//
+//   - The new chain descends by fetching the block named by the hash we
+//     currently hold and taking its ParentHash. Every hash in that
+//     sequence is therefore reachable from b by a chain of parent links,
+//     so a node with a stale or divergent view cannot slip a block from
+//     another fork into the walk: either it has the exact block we asked
+//     for, or the fetch fails loudly.
+//   - The old chain descends through the ring's ParentHash fields. That
+//     also means a *hole* in the ring is not automatically fatal: an entry
+//     at height h+1 still tells us what the old chain had at height h,
+//     even though the block itself was never recorded. Bridging the hole
+//     this way is what keeps the walk from sailing past a height both
+//     chains actually agree on and orphaning data that was canonical the
+//     whole time. What we cannot do is descend *below* a hole, because
+//     nothing tells us the old chain's hash at h-1 — and absence of data
+//     is not evidence of agreement, so that case fails loudly.
+func (r *ReorgDetector) findCommonAncestor(ctx context.Context, b *Block, ringTip uint64) (uint64, error) {
 	if r.fetcher == nil {
-		return 0, fmt.Errorf("chain: reorg: no BlockFetcher configured; cannot verify a common ancestor for block %d", b.Number)
+		return 0, fmt.Errorf("%w: no BlockFetcher configured (block %d)", ErrNoCommonAncestor, b.Number)
 	}
 
-	lookback := uint64(r.maxLookback)
-	for dist := uint64(1); dist <= lookback && dist <= b.Number; dist++ {
-		h := b.Number - dist
-		ringEntry, haveRing := r.knownBlocks[h]
-		if !haveRing {
-			// Nothing recorded at this height to compare against;
-			// neither confirms nor refutes agreement, so keep walking.
-			continue
+	// Reduce the longer chain to the height of the shorter one, so the two
+	// pointers start level with each other.
+	height := ringTip
+	if b.Number < height {
+		height = b.Number
+	}
+
+	newHash := b.Hash
+	for n := b.Number; n > height; n-- {
+		var err error
+		if newHash, err = r.parentOfNewChain(ctx, b, newHash, n); err != nil {
+			return 0, err
+		}
+	}
+
+	tipBlock := r.knownBlocks[ringTip]
+	oldHash := tipBlock.Hash
+	for n := ringTip; n > height; n-- {
+		var err error
+		if oldHash, err = r.parentOfOldChain(oldHash, n); err != nil {
+			return 0, err
+		}
+	}
+
+	for steps := 0; steps <= r.maxLookback; steps++ {
+		if err := ctx.Err(); err != nil {
+			return 0, fmt.Errorf("chain: reorg: ancestor walk for block %d: %w", b.Number, err)
+		}
+		if oldHash == newHash {
+			return height, nil
+		}
+		if height == 0 {
+			break // nothing below genesis to compare
 		}
 
-		var newForkHash string
-		if dist == 1 {
-			newForkHash = b.ParentHash
-		} else {
-			trueBlock, err := r.fetcher.BlockByNumber(ctx, h)
-			if err != nil {
-				return 0, fmt.Errorf("chain: reorg: fetch block %d verifying common ancestor for block %d: %w", h, b.Number, err)
-			}
-			newForkHash = trueBlock.Hash
+		// The ring step is checked first because it is free: if recorded
+		// history can't take us any lower, there is no point spending a
+		// round trip fetching the new fork's next block.
+		nextOld, err := r.parentOfOldChain(oldHash, height)
+		if err != nil {
+			return 0, err
 		}
-
-		if ringEntry.Hash == newForkHash {
-			return h, nil
+		nextNew, err := r.parentOfNewChain(ctx, b, newHash, height)
+		if err != nil {
+			return 0, err
 		}
+		newHash, oldHash, height = nextNew, nextOld, height-1
 	}
 
 	return 0, fmt.Errorf(
-		"chain: reorg: no common ancestor for block %d within lookback of %d blocks — reorg exceeds tracked window",
-		b.Number, r.maxLookback,
+		"%w: block %d — the fork is deeper than the %d-block lookback window",
+		ErrNoCommonAncestor, b.Number, r.maxLookback,
 	)
 }
 
+// parentOfNewChain returns the hash of the block preceding hash (which
+// sits at height) on the incoming block's chain.
+func (r *ReorgDetector) parentOfNewChain(ctx context.Context, b *Block, hash string, height uint64) (string, error) {
+	if height == b.Number && hash == b.Hash {
+		// b carries its own parent link; no round trip needed for the
+		// first step down.
+		return b.ParentHash, nil
+	}
+
+	fetchCtx, cancel := context.WithTimeout(ctx, r.fetchTimeout)
+	defer cancel()
+
+	fetched, err := r.fetcher.BlockByHash(fetchCtx, hash)
+	if err != nil {
+		return "", fmt.Errorf("%w: block %s (height %d) while walking back from block %d: %w",
+			ErrFetchBlock, hash, height, b.Number, err)
+	}
+	// Everything below re-checks what we asked for against what came back.
+	// BlockFetcher is a public interface and *Client is not its only
+	// possible implementation, and provenance is the entire point of this
+	// function — an unverified answer here is exactly the class of defect
+	// this walk exists to prevent.
+	if fetched == nil {
+		return "", fmt.Errorf("%w: block %s: fetcher returned no block and no error", ErrFetchBlock, hash)
+	}
+	if fetched.Hash != hash {
+		return "", fmt.Errorf("%w: asked for block %s but got %s", ErrFetchBlock, hash, fetched.Hash)
+	}
+	if fetched.Number != height {
+		return "", fmt.Errorf("%w: block %s should sit at height %d but reports height %d",
+			ErrFetchBlock, hash, height, fetched.Number)
+	}
+	return fetched.ParentHash, nil
+}
+
+// parentOfOldChain returns the hash the recorded chain had at height-1,
+// given that it had oldHash at height.
+//
+// It reads the parent link off the ring entry at height, which is why a
+// single missing entry lower down does not blind the walk. Once the entry
+// at height itself is missing (or is a different block than the one we are
+// tracking), the recorded chain's hash below it is simply unknown, and
+// saying anything about it would be a guess.
+func (r *ReorgDetector) parentOfOldChain(oldHash string, height uint64) (string, error) {
+	entry, ok := r.knownBlocks[height]
+	if !ok {
+		return "", fmt.Errorf(
+			"%w: nothing recorded at height %d, so the recorded chain's hash below it is unknown",
+			ErrNoCommonAncestor, height,
+		)
+	}
+	if entry.Hash != oldHash {
+		return "", fmt.Errorf(
+			"%w: recorded history is not self-consistent at height %d (have %s, expected %s)",
+			ErrNoCommonAncestor, height, entry.Hash, oldHash,
+		)
+	}
+	return entry.ParentHash, nil
+}
+
 // HandleBlock is CheckAncestor's value-typed counterpart, matching this
-// task's documented interface (`HandleBlock(ctx, b) (ReorgEvent, error)`,
-// returning a zero ReorgEvent when there is no reorg) for callers that
-// want a plain value rather than a *ReorgEvent they must nil-check.
+// task's documented interface (returning a zero ReorgEvent when there is
+// no reorg) for callers that want a plain value rather than a *ReorgEvent
+// they must nil-check.
 func (r *ReorgDetector) HandleBlock(ctx context.Context, b *Block) (ReorgEvent, error) {
 	ev, err := r.CheckAncestor(ctx, b)
 	if err != nil {

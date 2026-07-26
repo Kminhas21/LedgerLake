@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -121,61 +122,163 @@ func TestMarkOrphaned_RefusesRangeContainingFinalizedSwapEventRow(t *testing.T) 
 	}
 }
 
-// TestMarkOrphaned_UpdatePredicateExcludesFinalizedRowPromotedMidTransaction
-// proves the structural half of the finalized-row guarantee holds even
-// when the upfront guard can't see it coming: a row that gets promoted
-// to 'finalized' by a *different, already-committed* transaction after
-// the guard's SELECT has already run, but before the UPDATE executes,
-// must still be excluded by the UPDATE's own WHERE clause.
+// TestMarkOrphaned_FinalizedPromotionMidCall_AbortsInsteadOfPartiallyApplying
+// drives the *real* MarkOrphaned through the promotion race, rather than
+// re-typing its guard and its UPDATE into the test body. An earlier
+// version of this test did the latter, which meant it would still have
+// passed with `AND confidence <> 'finalized'` deleted from reorg_store.go
+// — it was asserting about a copy of the code, not the code.
 //
-// WithTx opens transactions at Postgres's default READ COMMITTED
-// isolation (see store.go), which means each individual statement in a
-// transaction sees the latest committed data as of *that statement*, not
-// a snapshot frozen at BeginTx. This test reproduces that ordering
-// directly — begin a transaction, run the same finalized-count guard
-// query MarkOrphaned runs (seeing 0), then have a second, independent
-// connection promote a row to 'finalized' and commit, then run the same
-// UPDATE MarkOrphaned runs — and confirms the newly-finalized row is
-// excluded, not flipped to 'orphaned', even though the guard had already
-// "passed" before the promotion happened.
-func TestMarkOrphaned_UpdatePredicateExcludesFinalizedRowPromotedMidTransaction(t *testing.T) {
+// The race is built deterministically, no sleeps and no chance of running
+// out of order, using Postgres's own row locking:
+//
+//  1. A promoter transaction UPDATEs block 100 to 'finalized' and does not
+//     commit. That takes a row lock and leaves the change invisible to
+//     everyone else (WithTx runs at READ COMMITTED — see store.go).
+//  2. MarkOrphaned starts in a goroutine. Its upfront guard sees zero
+//     finalized rows, because the promotion is still uncommitted, so it
+//     proceeds — this is exactly the window the guard cannot cover.
+//  3. Its UPDATE then blocks on the row lock. We wait for that to actually
+//     be true by asking Postgres who is blocked on whom, then commit the
+//     promoter.
+//  4. MarkOrphaned's UPDATE wakes up, re-evaluates its WHERE against the
+//     now-committed row (READ COMMITTED re-checks after a lock wait), and
+//     skips block 100.
+//
+// Skipping is correct, but silently returning "1 row orphaned, no error"
+// would leave the caller believing the range was handled while block 100
+// still has canonical rows. MarkOrphaned must abort so the transaction
+// rolls back and nothing is half-applied.
+func TestMarkOrphaned_FinalizedPromotionMidCall_AbortsInsteadOfPartiallyApplying(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 	seedChain(t, s, 100, 101)
 
+	// (1) Uncommitted promotion of block 100, holding its row lock.
+	promoter, err := s.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer promoter.Rollback() //nolint:errcheck // no-op once committed below
+	_, err = promoter.ExecContext(ctx,
+		"UPDATE swap_events SET confidence = 'finalized' WHERE block_number = 100")
+	require.NoError(t, err)
+
+	// (2) The real MarkOrphaned, in its own transaction.
+	type result struct {
+		rows int
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		var rows int
+		err := s.WithTx(ctx, func(tx *sql.Tx) error {
+			var innerErr error
+			rows, innerErr = s.MarkOrphaned(ctx, tx, 100, 101)
+			return innerErr
+		})
+		done <- result{rows: rows, err: err}
+	}()
+
+	// (3) Wait until that transaction is genuinely blocked on the lock,
+	// then release it. Polling Postgres's own view of blocked backends is
+	// what makes the interleaving deterministic instead of timing-based.
+	require.Eventually(t, func() bool {
+		var blocked int
+		if err := s.DB.QueryRowContext(ctx,
+			"SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0").Scan(&blocked); err != nil {
+			return false
+		}
+		return blocked > 0
+	}, 10*time.Second, 20*time.Millisecond, "MarkOrphaned's UPDATE should be waiting on the promoter's row lock")
+
+	require.NoError(t, promoter.Commit())
+
+	// (4) MarkOrphaned must refuse rather than report a quietly reduced count.
+	got := <-done
+	require.Error(t, got.err, "a partially-applied orphaning must not be reported as success")
+	assert.Contains(t, got.err.Error(), "finalized")
+	assert.Equal(t, 0, got.rows, "no count may be reported alongside an error")
+
+	// Nothing may be left half-done: the transaction rolled back, so both
+	// rows are still canonical and both blocks rows still exist.
+	for _, n := range []uint64{100, 101} {
+		var status string
+		require.NoError(t, s.DB.QueryRowContext(ctx,
+			"SELECT status FROM swap_events WHERE block_number = $1", n).Scan(&status))
+		assert.Equalf(t, "canonical", status, "block %d must be untouched after the abort", n)
+	}
+	var blockRows int
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		"SELECT count(*) FROM blocks WHERE block_number BETWEEN 100 AND 101").Scan(&blockRows))
+	assert.Equal(t, 2, blockRows, "the blocks DELETE must have rolled back too")
+
+	// And the finalized row itself was never orphaned, which is the
+	// invariant all of this protects.
+	var confidence string
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		"SELECT confidence FROM swap_events WHERE block_number = 100").Scan(&confidence))
+	assert.Equal(t, "finalized", confidence)
+}
+
+// TestMarkOrphaned_UpdatePredicateHoldsEvenIfCallerIgnoresTheError pins
+// the *structural* half of the finalized-row guarantee, which the abort
+// above deliberately hides.
+//
+// The abort is the belt: it turns a partially-applied orphaning into a
+// loud error so the caller rolls back. `AND confidence <> 'finalized'` on
+// the DML is the suspenders: it means the finalized row is never written
+// in the first place. Because the belt rolls everything back, a test that
+// only checks the final state after a well-behaved caller cannot tell the
+// two apart — deleting the predicate would still leave the finalized row
+// canonical, via rollback rather than via never being touched.
+//
+// So this test does what the suspenders exist for: it drives the same
+// promotion race, then *commits anyway*, ignoring MarkOrphaned's error the
+// way a buggy caller might. If the predicate is missing, block 100 is
+// orphaned and that commit makes it permanent.
+func TestMarkOrphaned_UpdatePredicateHoldsEvenIfCallerIgnoresTheError(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedChain(t, s, 100, 101)
+
+	promoter, err := s.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer promoter.Rollback() //nolint:errcheck // no-op once committed below
+	_, err = promoter.ExecContext(ctx,
+		"UPDATE swap_events SET confidence = 'finalized' WHERE block_number = 100")
+	require.NoError(t, err)
+
 	tx, err := s.DB.BeginTx(ctx, nil)
 	require.NoError(t, err)
-	defer tx.Rollback()
 
-	// Same guard query MarkOrphaned runs, on the same connection/tx.
-	var finalizedCount int
-	require.NoError(t, tx.QueryRowContext(ctx, `
-		SELECT count(*) FROM swap_events WHERE block_number BETWEEN 100 AND 101 AND confidence = 'finalized'
-	`).Scan(&finalizedCount))
-	require.Equal(t, 0, finalizedCount, "guard must see no finalized rows yet")
+	errCh := make(chan error, 1)
+	go func() {
+		_, markErr := s.MarkOrphaned(ctx, tx, 100, 101)
+		errCh <- markErr
+	}()
 
-	// A different, already-committed transaction promotes block 100 in
-	// between the guard check above and the UPDATE below.
-	_, err = s.DB.ExecContext(ctx, "UPDATE swap_events SET confidence = 'finalized' WHERE block_number = 100")
-	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		var blocked int
+		if err := s.DB.QueryRowContext(ctx,
+			"SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0").Scan(&blocked); err != nil {
+			return false
+		}
+		return blocked > 0
+	}, 10*time.Second, 20*time.Millisecond, "MarkOrphaned's UPDATE should be waiting on the promoter's row lock")
 
-	// Same UPDATE predicate MarkOrphaned runs.
-	res, err := tx.ExecContext(ctx, `
-		UPDATE swap_events SET status = 'orphaned'
-		WHERE block_number BETWEEN 100 AND 101 AND status = 'canonical' AND confidence <> 'finalized'
-	`)
-	require.NoError(t, err)
-	rows, err := res.RowsAffected()
-	require.NoError(t, err)
+	require.NoError(t, promoter.Commit())
+	require.Error(t, <-errCh, "MarkOrphaned still reports the partial application")
+
+	// The buggy part: commit despite the error.
 	require.NoError(t, tx.Commit())
 
-	assert.EqualValues(t, 1, rows, "only block 101 should be orphaned; block 100 was promoted mid-transaction")
-
 	var status100, status101 string
-	require.NoError(t, s.DB.QueryRowContext(ctx, "SELECT status FROM swap_events WHERE block_number = 100").Scan(&status100))
-	require.NoError(t, s.DB.QueryRowContext(ctx, "SELECT status FROM swap_events WHERE block_number = 101").Scan(&status101))
-	assert.Equal(t, "canonical", status100, "the mid-transaction-finalized row must never be orphaned, guard notwithstanding")
-	assert.Equal(t, "orphaned", status101)
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		"SELECT status FROM swap_events WHERE block_number = 100").Scan(&status100))
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		"SELECT status FROM swap_events WHERE block_number = 101").Scan(&status101))
+	assert.Equal(t, "canonical", status100,
+		"a finalized row must never be orphaned by the UPDATE itself, error handling notwithstanding")
+	assert.Equal(t, "orphaned", status101, "the non-finalized row in range was still orphaned")
 }
 
 // TestMarkOrphaned_RefusesRangeContainingFinalizedBlocksRow proves the

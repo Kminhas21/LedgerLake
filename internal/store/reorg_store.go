@@ -50,20 +50,20 @@ import (
 // statements as the actual, structural guarantee: even under that race,
 // a row that became finalized between the check and the write is
 // excluded from the UPDATE/DELETE themselves, so it is never flipped to
-// 'orphaned' — the worst outcome is a smaller-than-expected affected
-// count, never a finalized row getting orphaned.
+// 'orphaned'.
+//
+// Being skipped is still not the same as being handled, though: a
+// smaller-than-expected affected count returned alongside a nil error is
+// silent partial success, which is exactly what the loud refusal above
+// exists to prevent. So the count is taken a second time after the writes,
+// and any change aborts the whole operation.
 func (s *Store) MarkOrphaned(ctx context.Context, tx *sql.Tx, fromBlock, toBlock uint64) (int, error) {
 	if fromBlock > toBlock {
 		return 0, fmt.Errorf("store: mark orphaned: fromBlock %d is after toBlock %d", fromBlock, toBlock)
 	}
 
-	var finalizedCount int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT
-			(SELECT count(*) FROM swap_events WHERE block_number BETWEEN $1 AND $2 AND confidence = 'finalized')
-			+
-			(SELECT count(*) FROM blocks WHERE block_number BETWEEN $1 AND $2 AND confidence = 'finalized')
-	`, fromBlock, toBlock).Scan(&finalizedCount); err != nil {
+	finalizedCount, err := countFinalized(ctx, tx, fromBlock, toBlock)
+	if err != nil {
 		return 0, fmt.Errorf("store: mark orphaned: check finalized rows: %w", err)
 	}
 	if finalizedCount > 0 {
@@ -102,7 +102,41 @@ func (s *Store) MarkOrphaned(ctx context.Context, tx *sql.Tx, fromBlock, toBlock
 		return 0, fmt.Errorf("store: mark orphaned: delete blocks: %w", err)
 	}
 
+	// Re-check after the writes. The predicates above guarantee a
+	// concurrently-finalized row is never flipped to 'orphaned' — but that
+	// means such a row is silently *skipped*, and returning nil with a
+	// quietly reduced count is the same "partial success" the loud refusal
+	// at the top exists to prevent: a caller would record a rollback in
+	// commit_log and carry on, while one height in the supposedly-orphaned
+	// range still has canonical rows. If anything in range finalized while
+	// we were working, say so and let the caller roll the transaction back.
+	finalizedAfter, err := countFinalized(ctx, tx, fromBlock, toBlock)
+	if err != nil {
+		return 0, fmt.Errorf("store: mark orphaned: re-check finalized rows: %w", err)
+	}
+	if finalizedAfter != finalizedCount {
+		return 0, fmt.Errorf(
+			"store: mark orphaned: aborting range %d-%d: %d row(s) became finalized while orphaning (was %d) — those rows were skipped, so this operation is only partially applied",
+			fromBlock, toBlock, finalizedAfter, finalizedCount,
+		)
+	}
+
 	return int(rows), nil
+}
+
+// countFinalized reports how many rows in [fromBlock, toBlock] across
+// swap_events and blocks are already finalized. MarkOrphaned runs it both
+// before and after its writes, so it lives here rather than being written
+// out twice and drifting apart.
+func countFinalized(ctx context.Context, tx *sql.Tx, fromBlock, toBlock uint64) (int, error) {
+	var n int
+	err := tx.QueryRowContext(ctx, `
+		SELECT
+			(SELECT count(*) FROM swap_events WHERE block_number BETWEEN $1 AND $2 AND confidence = 'finalized')
+			+
+			(SELECT count(*) FROM blocks WHERE block_number BETWEEN $1 AND $2 AND confidence = 'finalized')
+	`, fromBlock, toBlock).Scan(&n)
+	return n, err
 }
 
 // LastKnownBlock returns the highest block number and hash this store has
