@@ -214,6 +214,13 @@ func TestIngestor_ProcessBlock_DispatchesBlockAndLogs(t *testing.T) {
 // new head itself — this is what makes reconnects safe: whatever was
 // mined while the WebSocket was down still gets ingested, in order,
 // instead of leaving a silent hole in block_number.
+//
+// It also asserts zero reorg events: this exact scenario (a contiguous
+// chain, just delivered with a gap) previously triggered a spurious
+// OnReorg, because the reorg check compared the arriving head's
+// ParentHash against the last block *dispatched before the gap* instead
+// of against its true immediate predecessor. That regression must be
+// caught here, not just by a reviewer reading the diff.
 func TestIngestor_ProcessBlock_BackfillsGap(t *testing.T) {
 	client := newFakeRPCClient()
 	sink := &fakeSink{}
@@ -224,17 +231,51 @@ func TestIngestor_ProcessBlock_BackfillsGap(t *testing.T) {
 
 	// Simulate blocks 6 and 7 having been mined while disconnected: block
 	// 8 arrives next over the (new) subscription, so 6 and 7 are a gap.
+	// The chain is perfectly contiguous — 8's parent is 7, 7's parent is
+	// 6, 6's parent is 5 — so no reorg occurred.
 	client.addBlock(&Block{Number: 6, Hash: "0xb6", ParentHash: "0xb5", Timestamp: time.Now()})
 	client.addBlock(&Block{Number: 7, Hash: "0xb7", ParentHash: "0xb6", Timestamp: time.Now()})
 	b8 := &Block{Number: 8, Hash: "0xb8", ParentHash: "0xb7", Timestamp: time.Now()}
 
 	require.NoError(t, ing.processBlock(context.Background(), b8))
 
-	blocks, _, _ := sink.snapshot()
+	blocks, _, reorgs := sink.snapshot()
 	require.Len(t, blocks, 4)
 	assert.Equal(t, []uint64{5, 6, 7, 8}, []uint64{
 		blocks[0].Number, blocks[1].Number, blocks[2].Number, blocks[3].Number,
 	})
+	assert.Empty(t, reorgs, "a contiguous, gap-backfilled sequence must not report a reorg")
+}
+
+// TestIngestor_ProcessBlock_DetectsReorgAfterGapBackfill proves a genuine
+// reorg is still detected when it coincides with a gap: blocks 6 and 7
+// backfill in cleanly (contiguous with block 5, the last dispatched
+// block), but the newly arrived head (block 8) claims a parent that
+// doesn't match the just-backfilled block 7 — i.e. the tip itself forked
+// on the very last step. This must fire exactly one reorg, distinguishing
+// it from the all-contiguous case in TestIngestor_ProcessBlock_BackfillsGap.
+func TestIngestor_ProcessBlock_DetectsReorgAfterGapBackfill(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &fakeSink{}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+
+	b5 := &Block{Number: 5, Hash: "0xb5", ParentHash: "0xb4", Timestamp: time.Now()}
+	require.NoError(t, ing.processBlock(context.Background(), b5))
+
+	client.addBlock(&Block{Number: 6, Hash: "0xb6", ParentHash: "0xb5", Timestamp: time.Now()})
+	client.addBlock(&Block{Number: 7, Hash: "0xb7", ParentHash: "0xb6", Timestamp: time.Now()})
+	// Block 8 arrives claiming a parent that is NOT the just-backfilled
+	// 0xb7 — the tip forked even though the backfilled gap (6, 7) chains
+	// together cleanly.
+	b8 := &Block{Number: 8, Hash: "0xb8-fork", ParentHash: "0xNOT-b7", Timestamp: time.Now()}
+
+	require.NoError(t, ing.processBlock(context.Background(), b8))
+
+	blocks, _, reorgs := sink.snapshot()
+	require.Len(t, blocks, 4) // 5, 6, 7 backfilled + 8 dispatched
+	require.Len(t, reorgs, 1)
+	assert.Equal(t, uint64(7), reorgs[0].OldTip, "OldTip must be the true immediate predecessor (7), not the pre-gap tip (5)")
+	assert.Equal(t, uint64(8), reorgs[0].NewTip)
 }
 
 // TestIngestor_ProcessBlock_DetectsTipReorg proves that when a new head's

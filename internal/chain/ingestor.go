@@ -185,22 +185,21 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 // never sees a hole in block_number.
 //
 // A tip reorg shows up when the new block's ParentHash doesn't match the
-// hash of the block we last dispatched: the tip we thought was canonical
-// just got replaced. This is a best-effort, tip-only signal (see
-// ReorgEvent.CommonAncestor) — detecting reorgs that go deeper than one
-// block, by comparing against stored chain history, is a separate
-// component's job, not this loop's.
+// hash of its true immediate predecessor (block b.Number-1) that we
+// dispatched: the tip we thought was canonical just got replaced. This is
+// a best-effort, tip-only signal (see ReorgEvent.CommonAncestor) —
+// detecting reorgs that go deeper than one block, by comparing against
+// stored chain history, is a separate component's job, not this loop's.
+//
+// The backfill runs first, on purpose: it is what makes i.lastHash the
+// hash of b.Number-1 (the block immediately before b) rather than
+// whatever block we last happened to dispatch before a gap. Checking the
+// reorg condition before backfilling compares b against a block that
+// isn't its parent at all — b.Number-1, not i.lastBlock — which is
+// guaranteed to look like a mismatch on every ordinary multi-block gap
+// (e.g. after any WebSocket reconnect that missed a block) and fires a
+// false "reorg" even on a perfectly contiguous chain.
 func (i *Ingestor) processBlock(ctx context.Context, b *Block) error {
-	if i.lastHash != "" && b.ParentHash != i.lastHash {
-		i.notifyReorg(ctx, ReorgEvent{
-			OldTip:         i.lastBlock,
-			NewTip:         b.Number,
-			CommonAncestor: b.Number - 1,
-			Depth:          1,
-			DetectedAt:     time.Now(),
-		})
-	}
-
 	if i.lastBlock != 0 && b.Number > i.lastBlock+1 {
 		for n := i.lastBlock + 1; n < b.Number; n++ {
 			gapBlock, err := i.client.BlockByNumber(ctx, n)
@@ -211,6 +210,16 @@ func (i *Ingestor) processBlock(ctx context.Context, b *Block) error {
 				return fmt.Errorf("ingestor: backfill block %d: %w", n, err)
 			}
 		}
+	}
+
+	if i.lastHash != "" && b.ParentHash != i.lastHash {
+		i.notifyReorg(ctx, ReorgEvent{
+			OldTip:         i.lastBlock,
+			NewTip:         b.Number,
+			CommonAncestor: b.Number - 1,
+			Depth:          1,
+			DetectedAt:     time.Now(),
+		})
 	}
 
 	return i.dispatchBlock(ctx, b)
