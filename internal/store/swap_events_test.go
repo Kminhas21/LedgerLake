@@ -1,0 +1,192 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestAppendAndQuerySwapEvent exercises AppendBlock and AppendSwapEvent
+// together against a real Postgres instance: it writes one block and one
+// swap event inside a single transaction, then reads the row back to
+// confirm the values round-trip and that new rows default to the
+// 'canonical' status swap_events.status starts every row in.
+func TestAppendAndQuerySwapEvent(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	s, err := Open(context.Background(), dsn)
+	require.NoError(t, err)
+	defer s.Close()
+	ctx := context.Background()
+	_, err = s.DB.ExecContext(ctx, "TRUNCATE swap_events, commit_log, blocks RESTART IDENTITY")
+	require.NoError(t, err)
+
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := AppendBlock(ctx, tx, newTestBlock(100)); err != nil {
+			return err
+		}
+		return AppendSwapEvent(ctx, tx, newTestSwapEvent(100, 0))
+	})
+	require.NoError(t, err)
+
+	rows, err := s.DB.QueryContext(ctx,
+		"SELECT block_number, block_hash, status FROM swap_events WHERE block_number=100")
+	require.NoError(t, err)
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		var n uint64
+		var h, st string
+		require.NoError(t, rows.Scan(&n, &h, &st))
+		assert.Equal(t, uint64(100), n)
+		assert.Equal(t, "canonical", st)
+		count++
+	}
+	assert.Equal(t, 1, count)
+}
+
+// TestAppendSwapEvent_DoesNotDependOnBlocksRow proves AppendSwapEvent
+// stores its own block_hash/parent_hash/block_timestamp rather than
+// deriving them from the blocks table by block_number. This matters
+// during a reorg: two different blocks can share a block_number, so a
+// lookup keyed on block_number alone can silently attach the wrong
+// parent hash to a swap (or, as tested here, no parent hash at all if
+// AppendBlock was never called for that height). AppendSwapEvent must
+// still succeed and must store the values the caller passed in.
+func TestAppendSwapEvent_DoesNotDependOnBlocksRow(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	s, err := Open(context.Background(), dsn)
+	require.NoError(t, err)
+	defer s.Close()
+	ctx := context.Background()
+	_, err = s.DB.ExecContext(ctx, "TRUNCATE swap_events, commit_log, blocks RESTART IDENTITY")
+	require.NoError(t, err)
+
+	ev := newTestSwapEvent(200, 0)
+	// No AppendBlock(200) call: the blocks table has no row for height 200.
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		return AppendSwapEvent(ctx, tx, ev)
+	})
+	require.NoError(t, err)
+
+	var parentHash string
+	var ts time.Time
+	err = s.DB.QueryRowContext(ctx,
+		"SELECT parent_hash, block_timestamp FROM swap_events WHERE block_number=200").
+		Scan(&parentHash, &ts)
+	require.NoError(t, err)
+	assert.Equal(t, ev.ParentHash, parentHash)
+	assert.WithinDuration(t, ev.BlockTimestamp, ts, time.Second)
+}
+
+// TestAppendSwapEvent_DuplicateIsNoOp proves the UNIQUE (block_hash,
+// log_index) constraint plus ON CONFLICT DO NOTHING makes AppendSwapEvent
+// safe to call twice for the same log — this is what protects the
+// ingestor against inserting duplicate rows if it re-delivers a log it
+// already processed (e.g. after a reconnect-triggered gap backfill
+// re-fetches a block it had already ingested).
+func TestAppendSwapEvent_DuplicateIsNoOp(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	s, err := Open(context.Background(), dsn)
+	require.NoError(t, err)
+	defer s.Close()
+	ctx := context.Background()
+	_, err = s.DB.ExecContext(ctx, "TRUNCATE swap_events, commit_log, blocks RESTART IDENTITY")
+	require.NoError(t, err)
+
+	ev := newTestSwapEvent(300, 0)
+	insertTwice := func() error {
+		return s.WithTx(ctx, func(tx *sql.Tx) error {
+			return AppendSwapEvent(ctx, tx, ev)
+		})
+	}
+	require.NoError(t, insertTwice())
+	require.NoError(t, insertTwice())
+
+	var count int
+	err = s.DB.QueryRowContext(ctx,
+		"SELECT count(*) FROM swap_events WHERE block_number=300").Scan(&count)
+	require.NoError(t, err)
+	assert.Equal(t, 1, count)
+}
+
+// TestRecordCommit inserts a commit_log row and checks it gets a
+// monotonically increasing version_id — commit_log is LedgerLake's append-
+// only version history, so each call must produce a new id, never reuse
+// or update an existing one.
+func TestRecordCommit(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	s, err := Open(context.Background(), dsn)
+	require.NoError(t, err)
+	defer s.Close()
+	ctx := context.Background()
+	_, err = s.DB.ExecContext(ctx, "TRUNCATE swap_events, commit_log, blocks RESTART IDENTITY")
+	require.NoError(t, err)
+
+	start, end := uint64(100), uint64(100)
+	var firstID, secondID int64
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		firstID, err = RecordCommit(ctx, tx, "swap_events", "append", &start, &end, 1, nil)
+		return err
+	})
+	require.NoError(t, err)
+
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		secondID, err = RecordCommit(ctx, tx, "swap_events", "append", &start, &end, 1, &firstID)
+		return err
+	})
+	require.NoError(t, err)
+
+	assert.Greater(t, secondID, firstID)
+}
+
+// newTestBlock builds a *Block for tests. Block n's hash is derived from n,
+// and its parent hash is derived from n-1, so a chain of newTestBlock(n)
+// values forms a valid, linkable block sequence.
+func newTestBlock(n uint64) *Block {
+	return &Block{
+		Number:     n,
+		Hash:       fmt.Sprintf("0xblock%d", n),
+		ParentHash: fmt.Sprintf("0xblock%d", n-1),
+		Timestamp:  time.Now(),
+	}
+}
+
+// newTestSwapEvent builds a *SwapEvent for tests, addressed to the real Base
+// Uniswap V3 pool this project indexes.
+func newTestSwapEvent(block uint64, logIdx uint) *SwapEvent {
+	return &SwapEvent{
+		BlockNumber:    block,
+		BlockHash:      fmt.Sprintf("0xblock%d", block),
+		ParentHash:     fmt.Sprintf("0xblock%d", block-1),
+		BlockTimestamp: time.Now(),
+		LogIndex:       uint32(logIdx),
+		TxHash:         fmt.Sprintf("0xtx%d-%d", block, logIdx),
+		Pool:           "0xd0b53d9277642d899df5c87a3966a349a798f224",
+		Sender:         "0xsender",
+		Amount0:        "1000000",
+		Amount1:        "2000000",
+		SqrtPX96:       "1771595571142957102971870855",
+		Tick:           -5,
+		Liquidity:      "1000000000",
+	}
+}

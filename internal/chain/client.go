@@ -16,6 +16,12 @@ import (
 	"github.com/ethereum/go-ethereum/rpc"
 )
 
+// BaseMainnetChainID is Base L2's chain id. The ingestor checks this at
+// startup (see Ingestor.verifyChainID) so a misconfigured RPC URL — e.g.
+// pointed at a testnet, or an entirely different chain — fails loudly
+// instead of quietly ingesting data that looks plausible but isn't Base.
+const BaseMainnetChainID = 8453
+
 // Block is our own, minimal view of a chain block header. We keep hashes
 // as hex strings (rather than go-ethereum's common.Hash) so this package's
 // public API has no go-ethereum types leaking into callers like the
@@ -144,6 +150,88 @@ func (c *Client) Logs(ctx context.Context, fromBlock, toBlock uint64, addr strin
 		out = append(out, convertLog(l))
 	}
 	return out, nil
+}
+
+// ChainID returns the chain id the connected node reports via eth_chainId.
+// Every EVM chain has a distinct id (1 for Ethereum mainnet, 8453 for
+// Base, etc.), so this is the standard way to confirm an RPC endpoint is
+// actually the network the caller thinks it is.
+func (c *Client) ChainID(ctx context.Context) (uint64, error) {
+	id, err := c.http.ChainID(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("chain: chain id: %w", err)
+	}
+	return id.Uint64(), nil
+}
+
+// HeadSubscription streams newly mined block headers from a "newHeads"
+// WebSocket subscription, already decoded into our own Block type so
+// callers never need to import go-ethereum's types.Header.
+//
+// Blocks delivers one entry per new head. Err delivers at most one value —
+// go-ethereum subscriptions send a single error (nil on a clean
+// Unsubscribe, non-nil on a dropped connection) and then stop sending
+// anything else — after which the subscription is dead and the caller
+// must resubscribe to keep receiving new heads.
+type HeadSubscription struct {
+	Blocks <-chan *Block
+	errCh  <-chan error
+	raw    ethereum.Subscription
+}
+
+// Err returns the subscription's error channel. See HeadSubscription's
+// doc comment for how it behaves.
+func (s *HeadSubscription) Err() <-chan error { return s.errCh }
+
+// Unsubscribe cancels the subscription and stops its background decode
+// goroutine. Safe to call even on a HeadSubscription built by a test
+// fake (raw may be nil there).
+func (s *HeadSubscription) Unsubscribe() {
+	if s.raw != nil {
+		s.raw.Unsubscribe()
+	}
+}
+
+// SubscribeNewHeads opens a newHeads subscription over the client's
+// WebSocket connection. This has to go over ws rather than the plain HTTP
+// client: HTTP is request/response only, so there is no way for the node
+// to push new-block events to us as they happen — only a persistent
+// connection like a WebSocket can do that.
+func (c *Client) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, error) {
+	rawHeaders := make(chan *types.Header, 16)
+	// The ws *rpc.Client has no ChainID/FilterLogs/etc. convenience
+	// methods of its own; wrapping it in an ethclient.Client just for
+	// this call reuses go-ethereum's tested SubscribeNewHead logic
+	// instead of hand-building the "eth_subscribe"/"newHeads" RPC call.
+	wsClient := ethclient.NewClient(c.ws)
+	sub, err := wsClient.SubscribeNewHead(ctx, rawHeaders)
+	if err != nil {
+		return nil, fmt.Errorf("chain: subscribe newHeads: %w", err)
+	}
+
+	blocks := make(chan *Block, 16)
+	errCh := make(chan error, 1)
+	go func() {
+		defer close(blocks)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case err := <-sub.Err():
+				errCh <- err
+				return
+			case h := <-rawHeaders:
+				b, err := headerToBlock(h)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				blocks <- b
+			}
+		}
+	}()
+
+	return &HeadSubscription{Blocks: blocks, errCh: errCh, raw: sub}, nil
 }
 
 // SwapEventTopic is the keccak256 hash of the Uniswap V3 pool's Swap
