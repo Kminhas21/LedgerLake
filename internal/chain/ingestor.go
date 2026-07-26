@@ -24,6 +24,16 @@ type ReorgEvent struct {
 	// bound (NewTip-1), not a verified common ancestor; a component that
 	// walks stored chain history (comparing against the blocks table) is
 	// needed to find the real one and to figure out Depth precisely.
+	//
+	// TODO(Task 6): that component is ReorgDetector (reorg.go). The
+	// provisional event built in processBlock below is a stopgap only —
+	// a sink that wires OnReorg straight into
+	// store.MarkOrphaned(ev.CommonAncestor+1, ev.OldTip) using *this*
+	// event will under-orphan any fork deeper than one block, because
+	// CommonAncestor here is always NewTip-1 regardless of true depth.
+	// Task 6's EventSink should run new blocks through ReorgDetector
+	// (which does inspect stored history) and use *its* ReorgEvent for
+	// any MarkOrphaned call, not this hardcoded one.
 	CommonAncestor uint64
 	Depth          int
 	DetectedAt     time.Time

@@ -90,10 +90,14 @@ func TestMarkOrphaned_DoesNotTouchRowsOutsideRange(t *testing.T) {
 	}
 }
 
-// TestMarkOrphaned_DoesNotTouchFinalizedRows proves the 'finalized'
-// confidence floor holds even when the caller's range includes a
-// finalized row: finalized rows must never be orphaned.
-func TestMarkOrphaned_DoesNotTouchFinalizedRows(t *testing.T) {
+// TestMarkOrphaned_RefusesRangeContainingFinalizedSwapEventRow proves that
+// when the requested range contains even one finalized swap_events row,
+// MarkOrphaned refuses the whole operation with a loud error rather than
+// silently skipping that row and reporting a smaller "success" — a reorg
+// reaching a finalized block is a catastrophic anomaly, not something to
+// paper over. Nothing in the range should be touched: not the finalized
+// row, and not the other, non-finalized rows either.
+func TestMarkOrphaned_RefusesRangeContainingFinalizedSwapEventRow(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 	seedChain(t, s, 100, 102)
@@ -102,24 +106,26 @@ func TestMarkOrphaned_DoesNotTouchFinalizedRows(t *testing.T) {
 		"UPDATE swap_events SET confidence = 'finalized' WHERE block_number = 101")
 	require.NoError(t, err)
 
-	var orphaned int
-	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		n, err := s.MarkOrphaned(ctx, tx, 100, 102)
-		orphaned = n
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := s.MarkOrphaned(ctx, tx, 100, 102)
 		return err
-	}))
-	assert.Equal(t, 2, orphaned, "the finalized row at 101 must not be counted")
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "finalized")
 
-	var status string
-	require.NoError(t, s.DB.QueryRowContext(ctx,
-		"SELECT status FROM swap_events WHERE block_number = 101").Scan(&status))
-	assert.Equal(t, "canonical", status, "a finalized row must never be orphaned")
+	for _, n := range []uint64{100, 101, 102} {
+		var status string
+		require.NoError(t, s.DB.QueryRowContext(ctx,
+			"SELECT status FROM swap_events WHERE block_number = $1", n).Scan(&status))
+		assert.Equalf(t, "canonical", status, "block %d must be untouched when the whole operation is refused", n)
+	}
 }
 
-// TestMarkOrphaned_DeletesBlocksInRangeOnly proves the blocks table
-// cleanup mirrors swap_events: rows inside the range are deleted, rows
-// outside it and finalized rows inside it are left alone.
-func TestMarkOrphaned_DeletesBlocksInRangeOnly(t *testing.T) {
+// TestMarkOrphaned_RefusesRangeContainingFinalizedBlocksRow proves the
+// same refusal fires when it's the blocks table (not swap_events) that
+// has a finalized row in range, and that the blocks table is left fully
+// intact — nothing deleted — when the operation is refused.
+func TestMarkOrphaned_RefusesRangeContainingFinalizedBlocksRow(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 	seedChain(t, s, 100, 103)
@@ -128,6 +134,27 @@ func TestMarkOrphaned_DeletesBlocksInRangeOnly(t *testing.T) {
 		"UPDATE blocks SET confidence = 'finalized' WHERE block_number = 102")
 	require.NoError(t, err)
 
+	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := s.MarkOrphaned(ctx, tx, 101, 103)
+		return err
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "finalized")
+
+	var count int
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		"SELECT count(*) FROM blocks WHERE block_number BETWEEN 101 AND 103").Scan(&count))
+	assert.Equal(t, 3, count, "the refused operation must not delete any blocks row, finalized or not")
+}
+
+// TestMarkOrphaned_DeletesBlocksInRangeOnly proves the blocks table
+// cleanup mirrors swap_events for the ordinary (no finalized rows) case:
+// rows inside the range are deleted, rows outside it are left alone.
+func TestMarkOrphaned_DeletesBlocksInRangeOnly(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedChain(t, s, 100, 103)
+
 	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
 		_, err := s.MarkOrphaned(ctx, tx, 101, 103)
 		return err
@@ -135,12 +162,8 @@ func TestMarkOrphaned_DeletesBlocksInRangeOnly(t *testing.T) {
 
 	var count int
 	require.NoError(t, s.DB.QueryRowContext(ctx,
-		"SELECT count(*) FROM blocks WHERE block_number = 101").Scan(&count))
-	assert.Equal(t, 0, count, "block 101 is in range and not finalized: its blocks row must be deleted")
-
-	require.NoError(t, s.DB.QueryRowContext(ctx,
-		"SELECT count(*) FROM blocks WHERE block_number = 102").Scan(&count))
-	assert.Equal(t, 1, count, "block 102 is finalized: its blocks row must survive")
+		"SELECT count(*) FROM blocks WHERE block_number BETWEEN 101 AND 103").Scan(&count))
+	assert.Equal(t, 0, count, "blocks 101-103 are in range: their rows must be deleted")
 
 	require.NoError(t, s.DB.QueryRowContext(ctx,
 		"SELECT count(*) FROM blocks WHERE block_number = 100").Scan(&count))

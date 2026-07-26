@@ -27,16 +27,36 @@ import (
 // simply wrong. It is deleted outright to make room for the AppendBlock
 // call that will follow once the new canonical chain is (re-)ingested.
 //
-// Both statements exclude confidence='finalized' rows. Base blocks reach
-// 'finalized' confidence only once they are deep enough behind the chain
-// tip that Base's own consensus guarantees them immutable — reorging one
-// is not supposed to be possible. Filtering on confidence here is a
-// defensive floor, not just a documentation promise: even if a caller
-// passes a range that (incorrectly) includes a finalized height, this
-// function still refuses to touch it.
+// Base blocks reach 'finalized' confidence only once they are deep enough
+// behind the chain tip that Base's own consensus guarantees them
+// immutable — reorging one is not supposed to be possible. So if the
+// requested range contains even one finalized row (in either table),
+// MarkOrphaned refuses the *entire* operation and touches nothing: a
+// reorg claiming to reach a finalized block is a serious anomaly (a bad
+// caller, a confidence-promotion bug, or a chain doing something Base
+// isn't supposed to allow), and silently skipping just that row while
+// reporting success for the rest would hide it. A loud error is the
+// safer contract — it forces whoever's driving the reorg to notice and
+// investigate rather than proceeding as if nothing were wrong.
 func (s *Store) MarkOrphaned(ctx context.Context, tx *sql.Tx, fromBlock, toBlock uint64) (int, error) {
 	if fromBlock > toBlock {
 		return 0, fmt.Errorf("store: mark orphaned: fromBlock %d is after toBlock %d", fromBlock, toBlock)
+	}
+
+	var finalizedCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT
+			(SELECT count(*) FROM swap_events WHERE block_number BETWEEN $1 AND $2 AND confidence = 'finalized')
+			+
+			(SELECT count(*) FROM blocks WHERE block_number BETWEEN $1 AND $2 AND confidence = 'finalized')
+	`, fromBlock, toBlock).Scan(&finalizedCount); err != nil {
+		return 0, fmt.Errorf("store: mark orphaned: check finalized rows: %w", err)
+	}
+	if finalizedCount > 0 {
+		return 0, fmt.Errorf(
+			"store: mark orphaned: refusing to orphan range %d-%d: %d row(s) already finalized — a reorg should never reach a finalized block",
+			fromBlock, toBlock, finalizedCount,
+		)
 	}
 
 	res, err := tx.ExecContext(ctx, `
@@ -44,7 +64,6 @@ func (s *Store) MarkOrphaned(ctx context.Context, tx *sql.Tx, fromBlock, toBlock
 		SET status = 'orphaned'
 		WHERE block_number BETWEEN $1 AND $2
 		  AND status = 'canonical'
-		  AND confidence <> 'finalized'
 	`, fromBlock, toBlock)
 	if err != nil {
 		return 0, fmt.Errorf("store: mark orphaned: update swap_events: %w", err)
@@ -57,9 +76,14 @@ func (s *Store) MarkOrphaned(ctx context.Context, tx *sql.Tx, fromBlock, toBlock
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM blocks
 		WHERE block_number BETWEEN $1 AND $2
-		  AND confidence <> 'finalized'
 	`, fromBlock, toBlock); err != nil {
-		return int(rows), fmt.Errorf("store: mark orphaned: delete blocks: %w", err)
+		// Never return a non-zero count alongside an error: a caller
+		// that only checks err would otherwise be handed a misleading
+		// "rows affected" number for an operation that didn't fully
+		// succeed. (The transaction this runs in should be rolled back
+		// by the caller on any error, but the return value contract
+		// stays honest either way.)
+		return 0, fmt.Errorf("store: mark orphaned: delete blocks: %w", err)
 	}
 
 	return int(rows), nil
