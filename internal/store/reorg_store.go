@@ -38,6 +38,20 @@ import (
 // reporting success for the rest would hide it. A loud error is the
 // safer contract — it forces whoever's driving the reorg to notice and
 // investigate rather than proceeding as if nothing were wrong.
+//
+// That upfront check runs in the same transaction as the UPDATE/DELETE
+// below, but under READ COMMITTED (the isolation level WithTx opens
+// transactions with — see store.go) a concurrent transaction that
+// promotes a row to 'finalized' *after* the check but *before* the
+// UPDATE commits is still visible to the UPDATE's own snapshot. So the
+// check alone is not enough to guarantee the invariant against a
+// concurrent promoter; it only guarantees a loud, early refusal for the
+// common case. `AND confidence <> 'finalized'` stays on both DML
+// statements as the actual, structural guarantee: even under that race,
+// a row that became finalized between the check and the write is
+// excluded from the UPDATE/DELETE themselves, so it is never flipped to
+// 'orphaned' — the worst outcome is a smaller-than-expected affected
+// count, never a finalized row getting orphaned.
 func (s *Store) MarkOrphaned(ctx context.Context, tx *sql.Tx, fromBlock, toBlock uint64) (int, error) {
 	if fromBlock > toBlock {
 		return 0, fmt.Errorf("store: mark orphaned: fromBlock %d is after toBlock %d", fromBlock, toBlock)
@@ -64,6 +78,7 @@ func (s *Store) MarkOrphaned(ctx context.Context, tx *sql.Tx, fromBlock, toBlock
 		SET status = 'orphaned'
 		WHERE block_number BETWEEN $1 AND $2
 		  AND status = 'canonical'
+		  AND confidence <> 'finalized'
 	`, fromBlock, toBlock)
 	if err != nil {
 		return 0, fmt.Errorf("store: mark orphaned: update swap_events: %w", err)
@@ -76,6 +91,7 @@ func (s *Store) MarkOrphaned(ctx context.Context, tx *sql.Tx, fromBlock, toBlock
 	if _, err := tx.ExecContext(ctx, `
 		DELETE FROM blocks
 		WHERE block_number BETWEEN $1 AND $2
+		  AND confidence <> 'finalized'
 	`, fromBlock, toBlock); err != nil {
 		// Never return a non-zero count alongside an error: a caller
 		// that only checks err would otherwise be handed a misleading

@@ -121,6 +121,63 @@ func TestMarkOrphaned_RefusesRangeContainingFinalizedSwapEventRow(t *testing.T) 
 	}
 }
 
+// TestMarkOrphaned_UpdatePredicateExcludesFinalizedRowPromotedMidTransaction
+// proves the structural half of the finalized-row guarantee holds even
+// when the upfront guard can't see it coming: a row that gets promoted
+// to 'finalized' by a *different, already-committed* transaction after
+// the guard's SELECT has already run, but before the UPDATE executes,
+// must still be excluded by the UPDATE's own WHERE clause.
+//
+// WithTx opens transactions at Postgres's default READ COMMITTED
+// isolation (see store.go), which means each individual statement in a
+// transaction sees the latest committed data as of *that statement*, not
+// a snapshot frozen at BeginTx. This test reproduces that ordering
+// directly — begin a transaction, run the same finalized-count guard
+// query MarkOrphaned runs (seeing 0), then have a second, independent
+// connection promote a row to 'finalized' and commit, then run the same
+// UPDATE MarkOrphaned runs — and confirms the newly-finalized row is
+// excluded, not flipped to 'orphaned', even though the guard had already
+// "passed" before the promotion happened.
+func TestMarkOrphaned_UpdatePredicateExcludesFinalizedRowPromotedMidTransaction(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedChain(t, s, 100, 101)
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	// Same guard query MarkOrphaned runs, on the same connection/tx.
+	var finalizedCount int
+	require.NoError(t, tx.QueryRowContext(ctx, `
+		SELECT count(*) FROM swap_events WHERE block_number BETWEEN 100 AND 101 AND confidence = 'finalized'
+	`).Scan(&finalizedCount))
+	require.Equal(t, 0, finalizedCount, "guard must see no finalized rows yet")
+
+	// A different, already-committed transaction promotes block 100 in
+	// between the guard check above and the UPDATE below.
+	_, err = s.DB.ExecContext(ctx, "UPDATE swap_events SET confidence = 'finalized' WHERE block_number = 100")
+	require.NoError(t, err)
+
+	// Same UPDATE predicate MarkOrphaned runs.
+	res, err := tx.ExecContext(ctx, `
+		UPDATE swap_events SET status = 'orphaned'
+		WHERE block_number BETWEEN 100 AND 101 AND status = 'canonical' AND confidence <> 'finalized'
+	`)
+	require.NoError(t, err)
+	rows, err := res.RowsAffected()
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	assert.EqualValues(t, 1, rows, "only block 101 should be orphaned; block 100 was promoted mid-transaction")
+
+	var status100, status101 string
+	require.NoError(t, s.DB.QueryRowContext(ctx, "SELECT status FROM swap_events WHERE block_number = 100").Scan(&status100))
+	require.NoError(t, s.DB.QueryRowContext(ctx, "SELECT status FROM swap_events WHERE block_number = 101").Scan(&status101))
+	assert.Equal(t, "canonical", status100, "the mid-transaction-finalized row must never be orphaned, guard notwithstanding")
+	assert.Equal(t, "orphaned", status101)
+}
+
 // TestMarkOrphaned_RefusesRangeContainingFinalizedBlocksRow proves the
 // same refusal fires when it's the blocks table (not swap_events) that
 // has a finalized row in range, and that the blocks table is left fully
