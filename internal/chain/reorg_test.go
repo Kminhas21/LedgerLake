@@ -124,6 +124,50 @@ func TestReorgDetector_DetectsDeepReorg_BareTipDelivery(t *testing.T) {
 	assert.True(t, has10, "the verified common ancestor must remain in the ring")
 }
 
+// TestReorgDetector_DetectsDeepReorg_SequentialDelivery covers the *other*
+// delivery shape for the same underlying reorg: instead of a bare new tip,
+// the new fork's blocks arrive one at a time from height 11 upward (what a
+// backfill produces). Both shapes must agree on the same fork point, and
+// the follow-on blocks must then extend cleanly rather than each looking
+// like a fresh reorg.
+func TestReorgDetector_DetectsDeepReorg_SequentialDelivery(t *testing.T) {
+	fetcher := newFakeFetcher()
+
+	detector := NewReorgDetector(fetcher, 64)
+	for _, b := range []*Block{
+		chainBlock(9, "h9", "h8"),
+		chainBlock(10, "h10", "h9"),
+		chainBlock(11, "h11a", "h10"),
+		chainBlock(12, "h12a", "h11a"),
+		chainBlock(13, "h13a", "h12a"), // old tip
+	} {
+		detector.RecordBlock(b)
+	}
+
+	// The new fork's block 11 arrives first, still rooted at the unchanged
+	// block 10 — settled by b's own parent link, so no round trip.
+	ev, err := detector.CheckAncestor(context.Background(), chainBlock(11, "h11b", "h10"))
+	require.NoError(t, err)
+	require.NotNil(t, ev)
+	assert.Equal(t, uint64(13), ev.OldTip)
+	assert.Equal(t, uint64(10), ev.CommonAncestor,
+		"must agree with the bare-tip delivery of the same reorg")
+	assert.Equal(t, 3, ev.Depth)
+	assert.Empty(t, fetcher.calls)
+
+	// The rest of the new fork then extends cleanly: one reorg, not four.
+	for _, b := range []*Block{
+		chainBlock(12, "h12b", "h11b"),
+		chainBlock(13, "h13b", "h12b"),
+		chainBlock(14, "h14b", "h13b"),
+	} {
+		ev, err := detector.CheckAncestor(context.Background(), b)
+		require.NoErrorf(t, err, "block %d should extend the new fork cleanly", b.Number)
+		assert.Nilf(t, ev, "block %d is a plain extension, not a second reorg", b.Number)
+	}
+	assert.Empty(t, fetcher.calls, "sequential delivery never needs to walk the fork itself")
+}
+
 // TestReorgDetector_StaleFetcherView_FailsLoudly is the review probe that
 // sank round 2: the new head arrives over the WebSocket, but the block
 // fetch goes out over a separate HTTP connection, typically to a different
@@ -317,6 +361,33 @@ func TestReorgDetector_CheckAncestor_SmallBlockNumbers_NoUnderflow(t *testing.T)
 	require.Error(t, err)
 	assert.Nil(t, ev)
 	assert.ErrorIs(t, err, ErrNoCommonAncestor)
+	// Running out of chain is not the same as running out of lookback, and
+	// the message must not claim the latter.
+	assert.Contains(t, err.Error(), "genesis")
+	assert.NotContains(t, err.Error(), "lookback")
+}
+
+// TestReorgDetector_ZeroValueFetchTimeoutIsSafe proves a ReorgDetector
+// built as a struct literal rather than through NewReorgDetector still
+// works. A zero fetchTimeout would mean context.WithTimeout(ctx, 0) — an
+// already-expired deadline — and every fetch would fail instantly with
+// DeadlineExceeded for no visible reason.
+func TestReorgDetector_ZeroValueFetchTimeoutIsSafe(t *testing.T) {
+	fetcher := newFakeFetcher().add(chainBlock(11, "0x11b", "0x10"))
+
+	detector := &ReorgDetector{
+		knownBlocks: map[uint64]*Block{},
+		maxLookback: 64,
+		fetcher:     fetcher,
+		// fetchTimeout deliberately left at its zero value
+	}
+	detector.RecordBlock(chainBlock(10, "0x10", "0x9"))
+	detector.RecordBlock(chainBlock(11, "0x11a", "0x10"))
+
+	ev, err := detector.CheckAncestor(context.Background(), chainBlock(12, "0x12b", "0x11b"))
+	require.NoError(t, err)
+	require.NotNil(t, ev)
+	assert.Equal(t, uint64(10), ev.CommonAncestor)
 }
 
 // TestReorgDetector_CleanExtension_NoReorg proves the ordinary case — a

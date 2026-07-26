@@ -49,6 +49,41 @@ func seedChain(t *testing.T, s *Store, from, to uint64) {
 	}))
 }
 
+// backendPID returns the Postgres backend process id serving tx. The
+// lock-ordering tests below use it to identify one specific connection.
+func backendPID(t *testing.T, tx *sql.Tx) int {
+	t.Helper()
+	var pid int
+	require.NoError(t, tx.QueryRowContext(context.Background(), "SELECT pg_backend_pid()").Scan(&pid))
+	return pid
+}
+
+// waitUntilBlockedBy blocks until some backend is waiting on a lock held
+// by the backend with id holderPID.
+//
+// The scoping to holderPID matters. pg_stat_activity is instance-wide: a
+// bare "is anything blocked?" predicate is satisfied by an unrelated
+// blocked connection — another database on the same server, or a
+// transaction leaked by an earlier failed run of these very tests. If it
+// fired early, the promoter would commit before MarkOrphaned's DML had
+// taken the lock, MarkOrphaned would hit its *upfront* refusal instead of
+// the race, and the test would pass green without ever exercising what it
+// claims to. Asking specifically "is anyone blocked by this connection"
+// cannot be satisfied by anything but the interleaving we are building.
+func waitUntilBlockedBy(t *testing.T, s *Store, holderPID int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		var blocked int
+		if err := s.DB.QueryRowContext(context.Background(),
+			"SELECT count(*) FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))",
+			holderPID).Scan(&blocked); err != nil {
+			return false
+		}
+		return blocked > 0
+	}, 10*time.Second, 20*time.Millisecond,
+		"expected a statement to be waiting on the lock held by backend %d", holderPID)
+}
+
 // TestMarkOrphaned_MarksCanonicalRowsInRange proves the basic contract:
 // swap_events rows in [fromBlock, toBlock] flip to 'orphaned', and the
 // count returned matches how many rows changed.
@@ -158,6 +193,7 @@ func TestMarkOrphaned_FinalizedPromotionMidCall_AbortsInsteadOfPartiallyApplying
 	promoter, err := s.DB.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer promoter.Rollback() //nolint:errcheck // no-op once committed below
+	promoterPID := backendPID(t, promoter)
 	_, err = promoter.ExecContext(ctx,
 		"UPDATE swap_events SET confidence = 'finalized' WHERE block_number = 100")
 	require.NoError(t, err)
@@ -178,18 +214,9 @@ func TestMarkOrphaned_FinalizedPromotionMidCall_AbortsInsteadOfPartiallyApplying
 		done <- result{rows: rows, err: err}
 	}()
 
-	// (3) Wait until that transaction is genuinely blocked on the lock,
-	// then release it. Polling Postgres's own view of blocked backends is
-	// what makes the interleaving deterministic instead of timing-based.
-	require.Eventually(t, func() bool {
-		var blocked int
-		if err := s.DB.QueryRowContext(ctx,
-			"SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0").Scan(&blocked); err != nil {
-			return false
-		}
-		return blocked > 0
-	}, 10*time.Second, 20*time.Millisecond, "MarkOrphaned's UPDATE should be waiting on the promoter's row lock")
-
+	// (3) Wait until that transaction is genuinely blocked on *this*
+	// promoter's lock, then release it.
+	waitUntilBlockedBy(t, s, promoterPID)
 	require.NoError(t, promoter.Commit())
 
 	// (4) MarkOrphaned must refuse rather than report a quietly reduced count.
@@ -243,12 +270,18 @@ func TestMarkOrphaned_UpdatePredicateHoldsEvenIfCallerIgnoresTheError(t *testing
 	promoter, err := s.DB.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	defer promoter.Rollback() //nolint:errcheck // no-op once committed below
+	promoterPID := backendPID(t, promoter)
 	_, err = promoter.ExecContext(ctx,
 		"UPDATE swap_events SET confidence = 'finalized' WHERE block_number = 100")
 	require.NoError(t, err)
 
 	tx, err := s.DB.BeginTx(ctx, nil)
 	require.NoError(t, err)
+	// Without this, any FailNow below unwinds the test with tx still open
+	// and still holding row locks — and the next test's TRUNCATE in
+	// openTestStore then waits on it forever, turning one failing test into
+	// a hung suite. Rolling back an already-committed tx is a no-op.
+	defer tx.Rollback() //nolint:errcheck
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -256,15 +289,7 @@ func TestMarkOrphaned_UpdatePredicateHoldsEvenIfCallerIgnoresTheError(t *testing
 		errCh <- markErr
 	}()
 
-	require.Eventually(t, func() bool {
-		var blocked int
-		if err := s.DB.QueryRowContext(ctx,
-			"SELECT count(*) FROM pg_stat_activity WHERE cardinality(pg_blocking_pids(pid)) > 0").Scan(&blocked); err != nil {
-			return false
-		}
-		return blocked > 0
-	}, 10*time.Second, 20*time.Millisecond, "MarkOrphaned's UPDATE should be waiting on the promoter's row lock")
-
+	waitUntilBlockedBy(t, s, promoterPID)
 	require.NoError(t, promoter.Commit())
 	require.Error(t, <-errCh, "MarkOrphaned still reports the partial application")
 
@@ -279,6 +304,60 @@ func TestMarkOrphaned_UpdatePredicateHoldsEvenIfCallerIgnoresTheError(t *testing
 	assert.Equal(t, "canonical", status100,
 		"a finalized row must never be orphaned by the UPDATE itself, error handling notwithstanding")
 	assert.Equal(t, "orphaned", status101, "the non-finalized row in range was still orphaned")
+}
+
+// TestMarkOrphaned_DeletePredicateHoldsEvenIfCallerIgnoresTheError is the
+// blocks-table twin of the test above, and it exists because the blocks
+// half of the immutability invariant was otherwise resting entirely on the
+// upfront guard — the one thing this race is defined to slip past.
+// Deleting `AND confidence <> 'finalized'` from the DELETE left the whole
+// store suite green until this test was added.
+//
+// Same construction, one difference: the promoter locks the *blocks* row.
+// MarkOrphaned's swap_events UPDATE is unaffected and runs straight
+// through; it is the DELETE that blocks, which is precisely the statement
+// under test. A finalized block's row must survive, because deleting it
+// would erase a height the chain has promised is permanent — and unlike
+// swap_events rows, which are only relabelled, a deleted blocks row is
+// gone.
+func TestMarkOrphaned_DeletePredicateHoldsEvenIfCallerIgnoresTheError(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedChain(t, s, 100, 101)
+
+	promoter, err := s.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer promoter.Rollback() //nolint:errcheck // no-op once committed below
+	promoterPID := backendPID(t, promoter)
+	_, err = promoter.ExecContext(ctx,
+		"UPDATE blocks SET confidence = 'finalized' WHERE block_number = 100")
+	require.NoError(t, err)
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer tx.Rollback() //nolint:errcheck // see the sibling test: a leaked tx hangs the next TRUNCATE
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, markErr := s.MarkOrphaned(ctx, tx, 100, 101)
+		errCh <- markErr
+	}()
+
+	waitUntilBlockedBy(t, s, promoterPID)
+	require.NoError(t, promoter.Commit())
+	require.Error(t, <-errCh, "MarkOrphaned still reports the partial application")
+
+	// The buggy part: commit despite the error.
+	require.NoError(t, tx.Commit())
+
+	var has100, has101 int
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		"SELECT count(*) FROM blocks WHERE block_number = 100").Scan(&has100))
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		"SELECT count(*) FROM blocks WHERE block_number = 101").Scan(&has101))
+	assert.Equal(t, 1, has100,
+		"a finalized blocks row must never be deleted by the DELETE itself, error handling notwithstanding")
+	assert.Equal(t, 0, has101, "the non-finalized blocks row in range was still deleted")
 }
 
 // TestMarkOrphaned_RefusesRangeContainingFinalizedBlocksRow proves the

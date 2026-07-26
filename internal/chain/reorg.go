@@ -175,6 +175,19 @@ func (r *ReorgDetector) CheckAncestor(ctx context.Context, b *Block) (*ReorgEven
 	// gap error and the caller aborted on it, the caller's own tip never
 	// advanced, so it re-delivers the same block forever. Recognising it as
 	// already-known breaks that loop.
+	//
+	// CONTRACT FOR THE CALLER (Task 6's sink): this makes a detected reorg
+	// a *once-only* signal, so the sink must finish persisting it before
+	// the head is acknowledged. By the time CheckAncestor returns a
+	// ReorgEvent it has already recorded b and dropped the abandoned fork's
+	// entries from the ring — the detector's state has moved on. If the
+	// sink's MarkOrphaned then fails and the same head is redelivered, this
+	// branch returns (nil, nil) and that reorg cannot be re-derived from
+	// the detector; recovery has to come from the store (LastKnownBlock)
+	// rather than from replaying the head. Concretely: do the orphaning and
+	// the block write in one transaction, and treat a failure there as
+	// fatal to the pipeline rather than something a retry of the same head
+	// will fix.
 	if existing, ok := r.knownBlocks[b.Number]; ok && existing.Hash == b.Hash {
 		return nil, nil
 	}
@@ -295,7 +308,13 @@ func (r *ReorgDetector) findCommonAncestor(ctx context.Context, b *Block, ringTi
 			return height, nil
 		}
 		if height == 0 {
-			break // nothing below genesis to compare
+			// Distinct from running out of lookback: we did not stop early,
+			// we ran out of chain. There is nothing below genesis, so the
+			// two chains share no block at all.
+			return 0, fmt.Errorf(
+				"%w: block %d — walked back to genesis without the two chains ever agreeing",
+				ErrNoCommonAncestor, b.Number,
+			)
 		}
 
 		// The ring step is checked first because it is free: if recorded
@@ -318,6 +337,19 @@ func (r *ReorgDetector) findCommonAncestor(ctx context.Context, b *Block, ringTi
 	)
 }
 
+// perFetchTimeout is how long a single BlockByHash call may take. It is
+// read through this helper rather than off the field directly so that a
+// zero-value ReorgDetector (one built as `&ReorgDetector{...}` rather than
+// through NewReorgDetector, which a test or a future caller may well do)
+// gets the default instead of a zero duration — context.WithTimeout(ctx, 0)
+// is already expired, which would fail every fetch instantly.
+func (r *ReorgDetector) perFetchTimeout() time.Duration {
+	if r.fetchTimeout <= 0 {
+		return defaultFetchTimeout
+	}
+	return r.fetchTimeout
+}
+
 // parentOfNewChain returns the hash of the block preceding hash (which
 // sits at height) on the incoming block's chain.
 func (r *ReorgDetector) parentOfNewChain(ctx context.Context, b *Block, hash string, height uint64) (string, error) {
@@ -327,7 +359,7 @@ func (r *ReorgDetector) parentOfNewChain(ctx context.Context, b *Block, hash str
 		return b.ParentHash, nil
 	}
 
-	fetchCtx, cancel := context.WithTimeout(ctx, r.fetchTimeout)
+	fetchCtx, cancel := context.WithTimeout(ctx, r.perFetchTimeout())
 	defer cancel()
 
 	fetched, err := r.fetcher.BlockByHash(fetchCtx, hash)
