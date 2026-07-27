@@ -49,6 +49,107 @@ func seedChain(t *testing.T, s *Store, from, to uint64) {
 	}))
 }
 
+// TestResumePoint_StopsBelowTheFirstHole is the core crash-recovery
+// query. A committed reorg rollback deletes the abandoned fork's rows and
+// writes the new tip in the same transaction, so history reads 1,2,3,_,5'.
+// MAX(block_number) is 5 and resuming there steps over height 4 forever;
+// the end of the contiguous run is 3, which is exactly where the new fork
+// still needs ingesting from.
+func TestResumePoint_StopsBelowTheFirstHole(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		for _, n := range []uint64{1, 2, 3, 5} {
+			if err := AppendBlock(ctx, tx, newTestBlock(n)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	var n uint64
+	var h string
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		n, h, err = s.ResumePoint(ctx, tx)
+		return err
+	}))
+	assert.Equal(t, uint64(3), n)
+	assert.Equal(t, newTestBlock(3).Hash, h)
+
+	// LastKnownBlock deliberately answers a different question, and using
+	// it here is the bug this function exists to prevent.
+	var last uint64
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		last, _, err = s.LastKnownBlock(ctx, tx)
+		return err
+	}))
+	assert.Equal(t, uint64(5), last, "the maximum height is not the resume point when history has a hole")
+}
+
+// TestResumePoint_ContiguousAndEmpty covers the two ordinary cases: no
+// holes at all (resume at the tip), and a first-ever start (nothing to
+// resume from, which is a normal state rather than an error).
+func TestResumePoint_ContiguousAndEmpty(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	var n uint64
+	var h string
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		n, h, err = s.ResumePoint(ctx, tx)
+		return err
+	}))
+	assert.Zero(t, n)
+	assert.Empty(t, h)
+
+	seedChain(t, s, 10, 14)
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		n, h, err = s.ResumePoint(ctx, tx)
+		return err
+	}))
+	assert.Equal(t, uint64(14), n)
+	assert.Equal(t, newTestBlock(14).Hash, h)
+}
+
+// TestRecentBlocks_ReturnsAWalkableWindow proves the reseeding query hands
+// back what a reorg ancestor walk actually needs: a bounded window of
+// consecutive blocks, oldest first, each carrying the parent_hash the walk
+// descends through. A single row is not enough — the walk could compare
+// one height and then have nothing to read below it.
+func TestRecentBlocks_ReturnsAWalkableWindow(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedChain(t, s, 1, 10)
+
+	var got []Block
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		got, err = s.RecentBlocks(ctx, tx, 8, 4)
+		return err
+	}))
+
+	require.Len(t, got, 4, "limit caps the window")
+	assert.Equal(t, uint64(5), got[0].Number, "oldest first")
+	assert.Equal(t, uint64(8), got[3].Number, "nothing above upTo")
+	for i := 1; i < len(got); i++ {
+		assert.Equal(t, got[i-1].Hash, got[i].ParentHash,
+			"each entry must link to the one below it, or the walk cannot descend")
+	}
+
+	// A window larger than recorded history is not an error.
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		got, err = s.RecentBlocks(ctx, tx, 3, 64)
+		return err
+	}))
+	assert.Len(t, got, 3)
+}
+
 // backendPID returns the Postgres backend process id serving tx. The
 // lock-ordering tests below use it to identify one specific connection.
 func backendPID(t *testing.T, tx *sql.Tx) int {

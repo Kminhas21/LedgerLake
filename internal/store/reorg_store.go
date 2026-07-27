@@ -149,6 +149,98 @@ func countFinalized(ctx context.Context, tx *sql.Tx, fromBlock, toBlock uint64) 
 // never a swap_events row, so deriving "the last block we know about"
 // from swap_events would silently skip swap-less blocks and report a
 // height that's too low.
+// ResumePoint returns the highest block below which recorded history has
+// no holes — the end of the contiguous run of blocks rows starting at the
+// lowest height on record — together with that block's hash. An empty
+// blocks table returns (0, "", nil).
+//
+// This, not LastKnownBlock, is where an indexer must restart, and the
+// difference is the whole crash-recovery story. A reorg rollback deletes
+// the abandoned fork's blocks rows in [CommonAncestor+1, OldTip] and
+// writes the new fork's block in the same transaction, so a crash right
+// afterwards leaves history looking like 1,2,3,_,5': MAX(block_number) is
+// 5, but heights 4 onwards are exactly what still needs ingesting.
+// Resuming from the maximum would step straight over that hole and never
+// fetch block 4 again — a permanent gap in the versioned dataset that
+// nothing downstream could detect.
+//
+// Deriving the answer from the table itself, rather than from any
+// in-memory marker, is what makes it survive a crash: whatever killed the
+// process, the first missing height is still the first missing height.
+// It is also self-healing for holes from any other cause — an interrupted
+// backfill, a failed write — not just for reorgs.
+//
+// The query asks for the lowest recorded height that has no successor.
+// With no holes that is simply the maximum; with a hole it is the block
+// just below the first one.
+func (s *Store) ResumePoint(ctx context.Context, tx *sql.Tx) (uint64, string, error) {
+	var n uint64
+	var h string
+	err := tx.QueryRowContext(ctx, `
+		SELECT b.block_number, b.block_hash
+		FROM blocks b
+		WHERE NOT EXISTS (
+			SELECT 1 FROM blocks nxt WHERE nxt.block_number = b.block_number + 1
+		)
+		ORDER BY b.block_number
+		LIMIT 1
+	`).Scan(&n, &h)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", nil
+	}
+	if err != nil {
+		return 0, "", fmt.Errorf("store: resume point: %w", err)
+	}
+	return n, h, nil
+}
+
+// RecentBlocks returns up to limit blocks at or below upTo, in ascending
+// height order.
+//
+// It exists to rebuild a ReorgDetector's in-memory ring after a restart.
+// Seeding that ring with a single block is not enough: the ancestor walk
+// descends the old chain through each entry's parent_hash, so with one
+// entry it can compare exactly one height and then has nothing to read
+// one step down. A reorg two blocks deep — ordinary on any chain — would
+// fail with "nothing recorded at height N" and halt the indexer, on the
+// same head, every restart. The blocks table already stores parent_hash,
+// so handing back a window of real history costs one query and makes the
+// walk work to its full lookback depth immediately.
+func (s *Store) RecentBlocks(ctx context.Context, tx *sql.Tx, upTo uint64, limit int) ([]Block, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT block_number, block_hash, parent_hash, timestamp
+		FROM blocks
+		WHERE block_number <= $1
+		ORDER BY block_number DESC
+		LIMIT $2
+	`, upTo, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: recent blocks: %w", err)
+	}
+	defer rows.Close()
+
+	var out []Block
+	for rows.Next() {
+		var b Block
+		if err := rows.Scan(&b.Number, &b.Hash, &b.ParentHash, &b.Timestamp); err != nil {
+			return nil, fmt.Errorf("store: recent blocks: scan: %w", err)
+		}
+		out = append(out, b)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: recent blocks: %w", err)
+	}
+	// The query descends so LIMIT keeps the newest rows; the caller wants
+	// them oldest-first, the order the chain was built in.
+	for lo, hi := 0, len(out)-1; lo < hi; lo, hi = lo+1, hi-1 {
+		out[lo], out[hi] = out[hi], out[lo]
+	}
+	return out, nil
+}
+
 func (s *Store) LastKnownBlock(ctx context.Context, tx *sql.Tx) (uint64, string, error) {
 	var n uint64
 	var h string

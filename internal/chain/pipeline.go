@@ -123,16 +123,23 @@ func (p *Pipeline) halt(cause error) error {
 	return stored
 }
 
-// OnBlock records one block, resolving any chain reorganization it implies
-// first.
+// OnBlock records one block and all of its Swap logs, resolving any chain
+// reorganization the block implies first.
 //
-// The block's own row gets no commit_log entry. commit_log versions the
+// Everything lands in a single transaction: the rollback of an abandoned
+// fork, the commit_log row versioning that rollback, the block row, its
+// swap rows, and the commit_log row versioning those. The block row is
+// what store.ResumePoint treats as proof that a height is ingested, so it
+// must never be able to commit without the data it stands for — a block
+// row present with its swaps missing is indistinguishable from a block
+// that had no swaps, and no later pass could tell the difference.
+//
+// The blocks row itself gets no commit_log entry. commit_log versions the
 // swap_events ledger — that is what 'append' and 'rollback' rows describe,
 // and what replaying them in version_id order reconstructs. blocks is
-// chain metadata that drives reorg handling and confidence promotion, not
-// a versioned dataset, so a version per block would add a row per height
-// that describes no change to the data anyone queries.
-func (p *Pipeline) OnBlock(ctx context.Context, b *Block) error {
+// chain metadata driving reorg handling and confidence promotion, not a
+// versioned dataset.
+func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 	if err := p.Halted(); err != nil {
 		return err
 	}
@@ -165,13 +172,29 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block) error {
 		}
 	}
 
+	// Decoding happens before the transaction opens so a malformed payload
+	// fails without holding a transaction, and so a block is never
+	// half-written because its fifth log turned out to be undecodable.
+	events, err := decodeSwapLogs(b, logs)
+	if err != nil {
+		return fmt.Errorf("chain: pipeline: block %d: %w", b.Number, err)
+	}
+
 	// One transaction. The orphaning and the commit_log row that versions
 	// it must land together or not at all: rows orphaned with no recorded
 	// version leave the ledger's history lying about what happened, and a
 	// version with nothing orphaned claims a rollback that never occurred.
-	// The new block's own row joins them because a reorg's ReorgEvent
-	// cannot be replayed — see the type comment — so the write that
-	// resolves it gets exactly one attempt.
+	// The block and its swaps join them for the reason in the doc comment
+	// above, and because a reorg's ReorgEvent cannot be replayed — see the
+	// type comment — so the write that resolves it gets exactly one
+	// attempt.
+	//
+	// WithTx opens transactions at Postgres's default READ COMMITTED. That
+	// is enough here: what the invariants need is atomicity — all of these
+	// statements commit together or none do — not isolation from
+	// concurrent writers, and a single ingestor is the only writer.
+	// MarkOrphaned carries its own structural guard against a concurrent
+	// confidence promoter.
 	txErr := p.store.WithTx(ctx, func(tx *sql.Tx) error {
 		if ev != nil {
 			from, to := ev.CommonAncestor+1, ev.OldTip
@@ -187,7 +210,29 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block) error {
 				"common_ancestor", ev.CommonAncestor, "depth", ev.Depth,
 				"orphaned_rows", n)
 		}
-		return store.AppendBlock(ctx, tx, toStoreBlock(b))
+
+		if err := store.AppendBlock(ctx, tx, toStoreBlock(b)); err != nil {
+			return err
+		}
+
+		inserted := 0
+		for _, e := range events {
+			n, err := store.AppendSwapEvent(ctx, tx, e)
+			if err != nil {
+				return err
+			}
+			inserted += n
+		}
+		// No rows changed, no version. Either the block genuinely carried
+		// no swaps, or this is a re-delivery of a height already stored —
+		// and a commit_log row is permanent, so one claiming an append
+		// that inserted nothing would misdescribe the ledger forever.
+		if inserted == 0 {
+			return nil
+		}
+		from, to := b.Number, b.Number
+		_, err := store.RecordCommit(ctx, tx, "swap_events", "append", &from, &to, inserted, nil)
+		return err
 	})
 	if txErr != nil {
 		if ev != nil {
@@ -203,38 +248,21 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block) error {
 	return nil
 }
 
-// OnLog decodes one Uniswap V3 Swap log and appends it to swap_events,
-// together with the commit_log row that versions the append.
-//
-// A log that is already stored inserts nothing (swap_events is keyed by
-// block_hash + log_index) and therefore records no version either: a
-// commit_log row is permanent, so a version claiming an append that
-// changed no rows would misdescribe the ledger forever.
-func (p *Pipeline) OnLog(ctx context.Context, b *Block, l Log) error {
-	if err := p.Halted(); err != nil {
-		return err
-	}
-
-	e, err := decodeSwapLog(b, l)
-	if err != nil {
-		return fmt.Errorf("chain: pipeline: block %d log %d: %w", b.Number, l.LogIndex, err)
-	}
-	if e == nil {
-		return nil // not a Swap event; nothing to store
-	}
-
-	return p.store.WithTx(ctx, func(tx *sql.Tx) error {
-		n, err := store.AppendSwapEvent(ctx, tx, e)
+// decodeSwapLogs decodes every Swap log in a block, skipping logs that
+// are not Swap events and failing on any that claims to be one but
+// cannot be decoded.
+func decodeSwapLogs(b *Block, logs []Log) ([]*store.SwapEvent, error) {
+	out := make([]*store.SwapEvent, 0, len(logs))
+	for _, l := range logs {
+		e, err := decodeSwapLog(b, l)
 		if err != nil {
-			return err
+			return nil, fmt.Errorf("log %d: %w", l.LogIndex, err)
 		}
-		if n == 0 {
-			return nil
+		if e != nil {
+			out = append(out, e)
 		}
-		from, to := e.BlockNumber, e.BlockNumber
-		_, err = store.RecordCommit(ctx, tx, "swap_events", "append", &from, &to, n, nil)
-		return err
-	})
+	}
+	return out, nil
 }
 
 // OnReorg announces a reorg to observers. OnBlock calls it itself, after
@@ -251,60 +279,70 @@ func (p *Pipeline) OnReorg(ctx context.Context, ev ReorgEvent) error {
 	return nil
 }
 
-// Resume reports the block ingestion should continue from and reseeds the
-// detector's in-memory ring with it, returning (0, "", nil) on a
-// first-ever start.
+// Resume reports the height ingestion should continue *after*, reseeds the
+// detector's in-memory ring from recorded history, and returns
+// (0, "", nil) on a first-ever start. Callers pass the returned height to
+// Ingestor.SeedCursor.
 //
-// This is the recovery path, and it reads the store rather than the
-// detector on purpose. The ring is memory-only, so a restart loses it
-// entirely; more subtly, a reorg the sink failed to persist is gone from
-// the ring too, because CheckAncestor prunes the abandoned fork before it
-// returns. The store is the only thing that survives both. It also lands
-// in the right place by construction: MarkOrphaned deletes the abandoned
-// fork's blocks rows in the same transaction as the orphaning, so once a
-// rollback has committed, LastKnownBlock *is* the common ancestor and
-// resuming from it re-ingests the new canonical chain.
+// This is the recovery path, and everything it needs comes from the store,
+// because the store is the only thing that survives a crash. The detector's
+// ring is memory-only; so is any pending rewind. What makes recorded
+// history sufficient is that the sink writes a height's block row and its
+// swap rows in one transaction, and a reorg rollback deletes the abandoned
+// fork's block rows in that same transaction. So a block row present means
+// that height is fully ingested, and a missing one means it is not —
+// whatever killed the process.
 //
-// Reseeding needs the resume block's parent hash, which the store's
-// LastKnownBlock does not carry, so the block is re-fetched by hash from
-// the chain. That fetch is best-effort: if it fails, the detector simply
-// cold-starts, which costs one unverified block rather than a failed
-// startup.
+// The resume point is therefore store.ResumePoint (the end of the
+// contiguous run of block rows), not the maximum height. After a rollback
+// those differ, and the difference is exactly the range that still needs
+// re-ingesting: a reorg at common ancestor 3 that wrote a new tip at 5
+// leaves 1,2,3,_,5', where resuming from 5 would step over height 4
+// forever.
+//
+// The ring is reseeded with a full lookback window of real blocks rather
+// than a single row. One entry lets the ancestor walk compare exactly one
+// height and then leaves it with nothing to read a step further down, so
+// any reorg deeper than one block would fail with "nothing recorded" and
+// halt — and since a halt is a common reason to be restarting, that would
+// wedge on the same head every time. blocks already stores parent_hash,
+// so this is one query and no network call.
 func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
 	var number uint64
 	var hash string
+	var window []store.Block
+
 	err := p.store.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		number, hash, err = p.store.LastKnownBlock(ctx, tx)
+		number, hash, err = p.store.ResumePoint(ctx, tx)
+		if err != nil || hash == "" {
+			return err
+		}
+		// maxLookback+1 entries so a fork whose common ancestor sits
+		// exactly a full window below the tip is still resolvable — the
+		// same span RecordBlock retains.
+		window, err = p.store.RecentBlocks(ctx, tx, number, p.detector.maxLookback+1)
 		return err
 	})
 	if err != nil {
 		return 0, "", fmt.Errorf("chain: pipeline: resume: %w", err)
 	}
 	if hash == "" {
+		p.logger.Info("no recorded chain history; starting from the first head seen")
 		return 0, "", nil
 	}
 
-	// Reaching into the detector's fetcher rather than holding a second
-	// one is deliberate: reseeding must ask the same node the detector
-	// will later walk, or the ring could be seeded from a view of the
-	// chain the walk cannot reproduce. Both types live in package chain,
-	// so this stays an internal detail.
-	if fetcher := p.detector.fetcher; fetcher != nil {
-		b, ferr := fetcher.BlockByHash(ctx, hash)
-		switch {
-		case ferr != nil:
-			p.logger.Warn("could not reseed reorg detector; first block after resume is unverified",
-				"block", number, "hash", hash, "err", ferr)
-		case b == nil || b.Hash != hash || b.Number != number:
-			p.logger.Warn("resume block failed its provenance check; detector not reseeded",
-				"block", number, "hash", hash)
-		default:
-			p.detector.RecordBlock(b)
-		}
+	for i := range window {
+		p.detector.RecordBlock(&Block{
+			Number:     window[i].Number,
+			Hash:       window[i].Hash,
+			ParentHash: window[i].ParentHash,
+			Timestamp:  window[i].Timestamp,
+		})
 	}
 
-	p.logger.Info("resuming from stored chain history", "block", number, "hash", hash)
+	p.logger.Info("resuming from recorded chain history",
+		"block", number, "hash", hash, "reseeded_blocks", len(window))
 	return number, hash, nil
 }
 

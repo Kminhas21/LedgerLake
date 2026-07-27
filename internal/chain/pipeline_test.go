@@ -263,15 +263,11 @@ func swapLogFor(b *Block, logIndex uint) Log {
 	}
 }
 
-// feed pushes one block and one Swap log through the sink in the order the
-// ingestor dispatches them: OnBlock first, then that block's logs.
+// feed pushes one block and its single Swap log through the sink the way
+// the ingestor dispatches them: together, in one call.
 func feed(t *testing.T, p *Pipeline, b *Block) error {
 	t.Helper()
-	ctx := context.Background()
-	if err := p.OnBlock(ctx, b); err != nil {
-		return err
-	}
-	return p.OnLog(ctx, b, swapLogFor(b, 0))
+	return p.OnBlock(context.Background(), b, []Log{swapLogFor(b, 0)})
 }
 
 func countRows(t *testing.T, s *store.Store, q string, args ...any) int {
@@ -374,10 +370,10 @@ func TestPipeline_ChainGapIsAdvisory(t *testing.T) {
 	p, _, s := newTestPipeline(t, 64)
 	ctx := context.Background()
 
-	require.NoError(t, p.OnBlock(ctx, pipelineBlock(10)))
+	require.NoError(t, p.OnBlock(ctx, pipelineBlock(10), nil))
 	// Block 20 arrives with 11..19 never recorded: continuity is
 	// unverifiable, but nothing says the chain reorganized.
-	require.NoError(t, p.OnBlock(ctx, pipelineBlock(20)), "a chain gap must not fail the block")
+	require.NoError(t, p.OnBlock(ctx, pipelineBlock(20), nil), "a chain gap must not fail the block")
 
 	assert.NoError(t, p.Halted())
 	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM blocks"))
@@ -414,7 +410,7 @@ func TestPipeline_ReorgBeyondLookbackHalts(t *testing.T) {
 	fork5 := forkBlock(5, fork4.Hash)
 	fetcher.add(fork2).add(fork3).add(fork4)
 
-	err := p.OnBlock(ctx, fork5)
+	err := p.OnBlock(ctx, fork5, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrPipelineHalted)
 	assert.ErrorIs(t, err, ErrNoCommonAncestor)
@@ -425,8 +421,7 @@ func TestPipeline_ReorgBeyondLookbackHalts(t *testing.T) {
 	// Latched: later work is refused rather than written onto an index
 	// whose reorg was never resolved.
 	before := countRows(t, s, "SELECT count(*) FROM blocks")
-	assert.ErrorIs(t, p.OnBlock(ctx, pipelineBlock(6)), ErrPipelineHalted)
-	assert.ErrorIs(t, p.OnLog(ctx, pipelineBlock(6), swapLogFor(pipelineBlock(6), 0)), ErrPipelineHalted)
+	assert.ErrorIs(t, p.OnBlock(ctx, pipelineBlock(6), []Log{swapLogFor(pipelineBlock(6), 0)}), ErrPipelineHalted)
 	assert.Equal(t, before, countRows(t, s, "SELECT count(*) FROM blocks"))
 	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'orphaned'"),
 		"nothing may be orphaned on the strength of a guess")
@@ -451,7 +446,7 @@ func TestPipeline_FetchFailureIsRetryable(t *testing.T) {
 	fork3 := forkBlock(3, fork2.Hash)
 	// The node cannot serve 0xh2b yet, so the walk cannot be completed.
 
-	err := p.OnBlock(ctx, fork3)
+	err := p.OnBlock(ctx, fork3, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrFetchBlock)
 	assert.NotErrorIs(t, err, ErrPipelineHalted)
@@ -461,7 +456,7 @@ func TestPipeline_FetchFailureIsRetryable(t *testing.T) {
 	// Once the node catches up, redelivering the same head resolves the
 	// reorg exactly as it would have the first time.
 	fetcher.add(fork2)
-	require.NoError(t, p.OnBlock(ctx, fork3))
+	require.NoError(t, p.OnBlock(ctx, fork3, nil))
 	assert.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"))
 	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'orphaned'"))
 }
@@ -492,7 +487,7 @@ func TestPipeline_ReorgWriteFailureHalts(t *testing.T) {
 	fork5 := forkBlock(5, fork4.Hash)
 	fetcher.add(fork4)
 
-	err = p.OnBlock(ctx, fork5)
+	err = p.OnBlock(ctx, fork5, nil)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrPipelineHalted)
 	require.Error(t, p.Halted())
@@ -505,28 +500,56 @@ func TestPipeline_ReorgWriteFailureHalts(t *testing.T) {
 		"the new fork's block must not land without its rollback")
 }
 
-// TestPipeline_OnLogIsIdempotent proves a redelivered log (the ordinary
-// consequence of a gap backfill re-fetching a height) neither duplicates
-// the swap row nor invents a second version for a write that changed
-// nothing. commit_log rows are permanent, so a phantom version is not
-// something a later pass could clean up.
-func TestPipeline_OnLogIsIdempotent(t *testing.T) {
+// TestPipeline_BlockRedeliveryIsIdempotent proves a redelivered block (the
+// ordinary consequence of a backfill re-fetching a height it already has)
+// neither duplicates swap rows nor invents a second version for a write
+// that changed nothing. commit_log rows are permanent, so a phantom
+// version is not something a later pass could clean up.
+func TestPipeline_BlockRedeliveryIsIdempotent(t *testing.T) {
 	p, _, s := newTestPipeline(t, 64)
 	ctx := context.Background()
 
 	b := pipelineBlock(1)
-	require.NoError(t, p.OnBlock(ctx, b))
-	require.NoError(t, p.OnLog(ctx, b, swapLogFor(b, 0)))
-	require.NoError(t, p.OnLog(ctx, b, swapLogFor(b, 0)))
+	logs := []Log{swapLogFor(b, 0), swapLogFor(b, 1)}
+	require.NoError(t, p.OnBlock(ctx, b, logs))
+	require.NoError(t, p.OnBlock(ctx, b, logs))
 
-	assert.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM swap_events"))
+	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM swap_events"))
 	assert.Equal(t, 1, countRows(t, s,
 		"SELECT count(*) FROM commit_log WHERE table_name = 'swap_events' AND operation = 'append'"))
 
+	// One version per block, counting every row that block actually added.
 	var affected int
 	require.NoError(t, s.DB.QueryRowContext(ctx,
 		"SELECT affected_row_count FROM commit_log WHERE operation = 'append'").Scan(&affected))
-	assert.Equal(t, 1, affected)
+	assert.Equal(t, 2, affected)
+}
+
+// TestPipeline_BlockAndSwapsAreAtomic proves a height can never be
+// recorded without the swaps that belong to it. The block row is what
+// ResumePoint treats as proof that a height is ingested, so a block row
+// committing while its swaps failed would leave a height that looks
+// complete but silently lost data — indistinguishable from a block that
+// genuinely had no swaps.
+//
+// The failure is induced with a log that claims to be a Swap but carries a
+// truncated payload, which is exactly the class of error the decoder is
+// built to refuse rather than skip.
+func TestPipeline_BlockAndSwapsAreAtomic(t *testing.T) {
+	p, _, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+
+	b := pipelineBlock(1)
+	bad := swapLogFor(b, 1)
+	bad.Data = bad.Data[:96]
+
+	err := p.OnBlock(ctx, b, []Log{swapLogFor(b, 0), bad})
+	require.Error(t, err)
+
+	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM blocks"),
+		"the height must not be recorded as ingested when its swaps did not land")
+	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM swap_events"))
+	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM commit_log"))
 }
 
 // TestPipeline_ResumeRecoversFromStore proves the recovery path the
@@ -541,7 +564,6 @@ func TestPipeline_ResumeRecoversFromStore(t *testing.T) {
 
 	for n := uint64(1); n <= 3; n++ {
 		require.NoError(t, feed(t, p, pipelineBlock(n)))
-		fetcher.add(pipelineBlock(n))
 	}
 
 	// A fresh process: new detector, empty ring, same store.
@@ -557,12 +579,85 @@ func TestPipeline_ResumeRecoversFromStore(t *testing.T) {
 	// canonical on both forks at once.
 	var seen []ReorgEvent
 	restarted.WatchReorgs(func(ev ReorgEvent) { seen = append(seen, ev) })
-	require.NoError(t, restarted.OnBlock(ctx, forkBlock(3, canonicalHash(2))))
+	require.NoError(t, restarted.OnBlock(ctx, forkBlock(3, canonicalHash(2)), nil))
 
 	require.Len(t, seen, 1)
 	assert.Equal(t, uint64(2), seen[0].CommonAncestor)
 	assert.Equal(t, 1, seen[0].Depth)
 	assert.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'orphaned'"))
+}
+
+// TestPipeline_ResumeSurvivesReorgDeeperThanOneAfterRestart is the
+// regression test for a wedge loop. Seeding the detector's ring with a
+// single block leaves the ancestor walk able to compare exactly one height
+// and nothing below it, so a fork two blocks deep fails with "nothing
+// recorded at height N" and halts. That is not an exotic case: a halt is
+// itself a common reason to be restarting, so the same head is redelivered
+// and halts again, forever, until someone edits the database by hand.
+//
+// Reseeding a full lookback window of real blocks — which the blocks table
+// can supply, parent hashes and all — is what makes the walk work to its
+// full depth from the first block after a restart.
+func TestPipeline_ResumeSurvivesReorgDeeperThanOneAfterRestart(t *testing.T) {
+	p, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+
+	for n := uint64(1); n <= 5; n++ {
+		require.NoError(t, feed(t, p, pipelineBlock(n)))
+	}
+
+	// Restart with an empty ring.
+	restarted := NewPipeline(s, NewReorgDetector(fetcher, 64), testLogger())
+	n, _, err := restarted.Resume(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(5), n)
+
+	// A fork two blocks deep, arriving as the first head after the restart.
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fetcher.add(fork4)
+
+	var seen []ReorgEvent
+	restarted.WatchReorgs(func(ev ReorgEvent) { seen = append(seen, ev) })
+	require.NoError(t, restarted.OnBlock(ctx, fork5, []Log{swapLogFor(fork5, 0)}))
+
+	require.NoError(t, restarted.Halted(), "a depth-2 reorg after a restart must resolve, not halt")
+	require.Len(t, seen, 1)
+	assert.Equal(t, uint64(3), seen[0].CommonAncestor)
+	assert.Equal(t, 2, seen[0].Depth)
+	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'orphaned'"))
+}
+
+// TestPipeline_ResumePointIsNotTheMaximumHeight pins the distinction the
+// whole crash-recovery story rests on. A committed rollback deletes the
+// abandoned fork's block rows and writes the new tip in the same
+// transaction, so recorded history reads 1,2,3,_,5'. MAX(block_number) is
+// 5 and resuming from it would step over height 4 forever; the end of the
+// contiguous run is 3, which is exactly the point from which the new fork
+// still needs ingesting.
+func TestPipeline_ResumePointIsNotTheMaximumHeight(t *testing.T) {
+	p, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+
+	for n := uint64(1); n <= 5; n++ {
+		require.NoError(t, feed(t, p, pipelineBlock(n)))
+	}
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fetcher.add(fork4)
+	require.NoError(t, p.OnBlock(ctx, fork5, []Log{swapLogFor(fork5, 0)}))
+
+	// The hole the rollback opened up.
+	require.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM blocks WHERE block_number = 4"))
+	var maxHeight int
+	require.NoError(t, s.DB.QueryRowContext(ctx, "SELECT max(block_number) FROM blocks").Scan(&maxHeight))
+	require.Equal(t, 5, maxHeight)
+
+	restarted := NewPipeline(s, NewReorgDetector(fetcher, 64), testLogger())
+	n, hash, err := restarted.Resume(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(3), n, "resume must land below the hole, not at the maximum height")
+	assert.Equal(t, canonicalHash(3), hash)
 }
 
 // TestPipeline_ResumeOnEmptyStore proves a first-ever start is a normal
@@ -653,4 +748,210 @@ func TestIngestorPipeline_DeepReorgReingestsWholeFork(t *testing.T) {
 	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'orphaned'"))
 	assert.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
 		"one reorg, one rollback version — the re-ingestion must not add another")
+}
+
+// -----------------------------------------------------------------------
+// Crash recovery
+// -----------------------------------------------------------------------
+
+// newIndexerOn builds a complete, freshly assembled Indexer against an
+// already-open store — a new Ingestor, a new Pipeline and a cold
+// ReorgDetector, wired exactly the way NewIndexer wires them in
+// production.
+//
+// This is how the tests below simulate a crash: nothing is mocked and
+// nothing is rolled back, the in-memory half of the system is simply
+// discarded and rebuilt while the database keeps whatever it had
+// committed. That is what a process restart *is*, and it is the only way
+// to find out whether recovery really comes from the store or from state a
+// crash would have erased.
+func newIndexerOn(t *testing.T, s *store.Store, client *fakeRPCClient, fetcher *fakeFetcher) *Indexer {
+	t.Helper()
+	return NewIndexer(s, client, fetcher, testPoolAddr, 64, testLogger())
+}
+
+// serveFork registers a block on both fakes: by number for the ingestor's
+// backfill, by hash for the detector's ancestor walk, plus its swap log.
+func serveFork(client *fakeRPCClient, fetcher *fakeFetcher, blocks ...*Block) {
+	for _, b := range blocks {
+		client.addBlock(b)
+		client.setLogs(b.Number, swapLogFor(b, 0))
+		fetcher.add(b)
+	}
+}
+
+// ingestCanonical drives blocks 1..to through an indexer, registering each
+// on the fake node first.
+func ingestCanonical(t *testing.T, ix *Indexer, client *fakeRPCClient, to uint64) {
+	t.Helper()
+	for n := uint64(1); n <= to; n++ {
+		b := pipelineBlock(n)
+		client.addBlock(b)
+		client.setLogs(n, swapLogFor(b, 0))
+		require.NoError(t, ix.Ingestor.processBlock(context.Background(), b))
+	}
+}
+
+// TestCrashRecovery_AfterReorgCommit_ConvergesWithNoHole kills the process
+// at the most dangerous instant in the whole pipeline: immediately after a
+// reorg's transaction commits.
+//
+// At that point the rollback has deleted the abandoned fork's block rows
+// and written the new tip, so recorded history has a hole in the middle —
+// and every in-memory trace of what to do about it (the detector's ring,
+// the ingestor's cursor, the pending rewind) is gone. If recovery depended
+// on any of that, the emptied heights would never be fetched again and the
+// versioned dataset would be permanently short a block, with nothing able
+// to detect it.
+func TestCrashRecovery_AfterReorgCommit_ConvergesWithNoHole(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+	client := newFakeRPCClient()
+
+	first := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, first, client, 5)
+
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fork6 := forkBlock(6, fork5.Hash)
+	serveFork(client, fetcher, fork4, fork5, fork6)
+
+	require.NoError(t, first.Ingestor.processBlock(ctx, fork5))
+
+	// The dangerous state: committed rollback, hole at height 4, and a
+	// rewind sitting in memory that is about to be lost.
+	require.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM blocks WHERE block_number = 4"))
+	require.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"))
+
+	// --- crash. Everything in memory is discarded; the database is not.
+	second := newIndexerOn(t, s, client, fetcher)
+	resumeAt, hash, err := second.Pipeline.Resume(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), resumeAt, "recovery must start below the hole the rollback left")
+	require.Equal(t, canonicalHash(3), hash)
+	second.Ingestor.SeedCursor(resumeAt)
+
+	// One head after the restart is enough to converge.
+	require.NoError(t, second.Ingestor.processBlock(ctx, fork6))
+	require.NoError(t, second.Pipeline.Halted())
+
+	assertConvergedFork(t, ctx, s, fork4, fork5, fork6)
+}
+
+// TestCrashRecovery_BeforeReorgCommit_StillDetectsTheReorg kills the
+// process just *before* the reorg is written — the other side of the same
+// window. Nothing was committed, so recorded history is intact, but the
+// restarted detector has a cold ring and the fork is two blocks deep. It
+// must still be recognised as a reorg rather than accepted as a clean
+// extension, which is only possible because the ring is reseeded from real
+// stored history rather than from a single row.
+func TestCrashRecovery_BeforeReorgCommit_StillDetectsTheReorg(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+	client := newFakeRPCClient()
+
+	first := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, first, client, 5)
+
+	// --- crash before the fork is ever delivered.
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fork6 := forkBlock(6, fork5.Hash)
+	serveFork(client, fetcher, fork4, fork5, fork6)
+
+	second := newIndexerOn(t, s, client, fetcher)
+	resumeAt, _, err := second.Pipeline.Resume(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(5), resumeAt, "history has no holes, so recovery resumes at the tip")
+	second.Ingestor.SeedCursor(resumeAt)
+
+	var seen []ReorgEvent
+	second.Pipeline.WatchReorgs(func(ev ReorgEvent) { seen = append(seen, ev) })
+
+	require.NoError(t, second.Ingestor.processBlock(ctx, fork5))
+	require.Len(t, seen, 1, "a depth-2 fork must be detected on the first head after a restart")
+	assert.Equal(t, uint64(3), seen[0].CommonAncestor)
+	assert.Equal(t, 2, seen[0].Depth)
+
+	require.NoError(t, second.Ingestor.processBlock(ctx, fork6))
+	require.NoError(t, second.Pipeline.Halted())
+
+	assertConvergedFork(t, ctx, s, fork4, fork5, fork6)
+}
+
+// TestCrashRecovery_InterruptedBackfill_LeavesNoPermanentHole crashes in
+// the middle of the re-ingestion itself. A node that cannot yet serve a
+// height on the new fork is the normal condition right after a reorg, so a
+// backfill failing partway is expected rather than exotic — and the rewind
+// that requested it lives in memory, so a restart erases it.
+//
+// Recorded history has to carry the request instead: the hole in blocks is
+// itself the durable record of what still needs fetching.
+func TestCrashRecovery_InterruptedBackfill_LeavesNoPermanentHole(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+	client := newFakeRPCClient()
+
+	first := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, first, client, 5)
+
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fork6 := forkBlock(6, fork5.Hash)
+	fetcher.add(fork4)
+	client.addBlock(fork5)
+	client.setLogs(5, swapLogFor(fork5, 0))
+	require.NoError(t, first.Ingestor.processBlock(ctx, fork5))
+
+	// The node has not caught up: it has dropped the old block 4 and does
+	// not yet have the fork's replacement, so the backfill the rewind
+	// asked for fails.
+	client.removeBlock(4)
+	client.addBlock(fork6)
+	client.setLogs(6, swapLogFor(fork6, 0))
+	require.Error(t, first.Ingestor.processBlock(ctx, fork6),
+		"backfilling a height the node cannot serve must fail loudly")
+	require.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM blocks WHERE block_number = 4"))
+
+	// --- crash mid-recovery, losing the pending rewind entirely.
+	serveFork(client, fetcher, fork4, fork5, fork6)
+
+	second := newIndexerOn(t, s, client, fetcher)
+	resumeAt, _, err := second.Pipeline.Resume(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), resumeAt)
+	second.Ingestor.SeedCursor(resumeAt)
+
+	require.NoError(t, second.Ingestor.processBlock(ctx, fork6))
+	assertConvergedFork(t, ctx, s, fork4, fork5, fork6)
+}
+
+// assertConvergedFork checks the end state every crash-recovery test above
+// must reach: blocks 1..6 all present and contiguous, heights 4..6 holding
+// the new fork's blocks, one canonical swap per height, the two replaced
+// swaps kept as orphaned history, and exactly one rollback version for the
+// one reorg.
+func assertConvergedFork(t *testing.T, ctx context.Context, s *store.Store, fork4, fork5, fork6 *Block) {
+	t.Helper()
+
+	assert.Equal(t, 6, countRows(t, s, "SELECT count(*) FROM blocks"), "no permanent hole in blocks")
+	for _, b := range []*Block{fork4, fork5, fork6} {
+		var got string
+		require.NoError(t, s.DB.QueryRowContext(ctx,
+			"SELECT block_hash FROM blocks WHERE block_number = $1", b.Number).Scan(&got))
+		assert.Equal(t, b.Hash, got, "height %d must hold the new fork's block", b.Number)
+	}
+
+	// Contiguity is the property recovery depends on, so assert it
+	// directly rather than inferring it from a row count.
+	assert.Equal(t, 0, countRows(t, s,
+		"SELECT count(*) FROM blocks b"+
+			" WHERE b.block_number < (SELECT max(block_number) FROM blocks)"+
+			" AND NOT EXISTS (SELECT 1 FROM blocks n WHERE n.block_number = b.block_number + 1)"),
+		"recorded history must have no gaps")
+
+	assert.Equal(t, 6, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'canonical'"))
+	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'orphaned'"))
+	assert.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
+		"one reorg, one rollback version")
 }

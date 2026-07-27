@@ -88,6 +88,16 @@ func (f *fakeRPCClient) addLog(blockNumber uint64, l Log) {
 	f.logsByBlock[blockNumber] = append(f.logsByBlock[blockNumber], l)
 }
 
+// removeBlock makes the fake node stop serving any block at a height,
+// modelling a node that has dropped the block it used to have there and
+// not yet caught up with the fork that replaced it — the normal state of
+// at least some peers in the moments after a reorg.
+func (f *fakeRPCClient) removeBlock(n uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.blocksByNumber, n)
+}
+
 // setLogs replaces everything the fake node reports at a height, which is
 // what a node does after a reorg: eth_getLogs answers for whichever block
 // is canonical there now, not for the one that used to be.
@@ -109,20 +119,14 @@ type fakeSink struct {
 	onBlockErr error
 }
 
-func (f *fakeSink) OnBlock(ctx context.Context, b *Block) error {
+func (f *fakeSink) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.onBlockErr != nil {
 		return f.onBlockErr
 	}
 	f.blocks = append(f.blocks, b)
-	return nil
-}
-
-func (f *fakeSink) OnLog(ctx context.Context, b *Block, l Log) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.logs = append(f.logs, l)
+	f.logs = append(f.logs, logs...)
 	return nil
 }
 
@@ -361,6 +365,106 @@ func TestIngestor_RewindTo_OnlyEverMovesBackwards(t *testing.T) {
 	assert.Len(t, blocks, 6, "no second backfill; the rewind was already applied")
 }
 
+// TestIngestor_SeedCursor_MakesAFreshIngestorBackfill proves the startup
+// path a restart depends on. RewindTo cannot do this job: it only ever
+// moves the cursor backwards, and a freshly built Ingestor's cursor is 0,
+// so every target is "forwards" and nothing is ever set — leaving the
+// backfill suppressed entirely and every height between the resume point
+// and the first head silently skipped.
+func TestIngestor_SeedCursor_MakesAFreshIngestorBackfill(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &fakeSink{}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+
+	for n := uint64(1); n <= 10; n++ {
+		client.addBlock(&Block{Number: n, Hash: fmt.Sprintf("0xb%d", n), ParentHash: fmt.Sprintf("0xb%d", n-1)})
+	}
+
+	// What Pipeline.Resume reported: everything up to 5 is already stored.
+	ing.SeedCursor(5)
+	require.NoError(t, ing.processBlock(context.Background(), &Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9"}))
+
+	blocks, _, _ := sink.snapshot()
+	var got []uint64
+	for _, b := range blocks {
+		got = append(got, b.Number)
+	}
+	assert.Equal(t, []uint64{6, 7, 8, 9, 10}, got,
+		"a seeded cursor must backfill the gap between the resume point and the first head")
+}
+
+// TestIngestor_RewindSurvivesAFailedBackfill is the regression for a
+// silently skipped range. The rewind used to be cleared before the
+// backfill ran, so a single failed fetch threw the request away: the next
+// head backfilled from the cursor instead, and the heights the reorg
+// emptied were never fetched again — with no error ever raised a second
+// time to reveal it.
+//
+// A node that cannot yet serve a height on the new fork is the normal
+// condition immediately after a reorg, so this is the expected path, not
+// an edge case.
+func TestIngestor_RewindSurvivesAFailedBackfill(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &fakeSink{}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+
+	for n := uint64(1); n <= 11; n++ {
+		client.addBlock(&Block{Number: n, Hash: fmt.Sprintf("0xb%d", n), ParentHash: fmt.Sprintf("0xb%d", n-1)})
+	}
+	ing.SeedCursor(5)
+	ing.RewindTo(3)
+
+	// The node cannot serve height 4 yet, so the backfill fails partway.
+	client.removeBlock(4)
+	require.Error(t, ing.processBlock(context.Background(), &Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9"}))
+
+	blocks, _, _ := sink.snapshot()
+	require.Empty(t, blocks, "nothing was dispatched, so nothing may be treated as ingested")
+
+	// The node catches up. The next head must still honour the rewind.
+	client.addBlock(&Block{Number: 4, Hash: "0xb4", ParentHash: "0xb3"})
+	require.NoError(t, ing.processBlock(context.Background(), &Block{Number: 11, Hash: "0xb11", ParentHash: "0xb10"}))
+
+	blocks, _, _ = sink.snapshot()
+	var got []uint64
+	for _, b := range blocks {
+		got = append(got, b.Number)
+	}
+	assert.Equal(t, []uint64{4, 5, 6, 7, 8, 9, 10, 11}, got,
+		"the rewind must survive the failed attempt; height 4 must not be skipped")
+}
+
+// TestIngestor_DispatchFailure_DoesNotAdvanceTheCursor proves a height
+// whose data did not land is not recorded as ingested. The cursor is what
+// tells the next head whether a height still needs work, so advancing it
+// past a failed write is how swaps get lost with nothing ever failing
+// again — the missing rows become indistinguishable from a block that
+// genuinely had none.
+func TestIngestor_DispatchFailure_DoesNotAdvanceTheCursor(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &fakeSink{}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+
+	for n := uint64(1); n <= 8; n++ {
+		client.addBlock(&Block{Number: n, Hash: fmt.Sprintf("0xb%d", n), ParentHash: fmt.Sprintf("0xb%d", n-1)})
+	}
+	ing.SeedCursor(5)
+
+	sink.onBlockErr = errors.New("connection reset by peer")
+	require.Error(t, ing.processBlock(context.Background(), &Block{Number: 6, Hash: "0xb6", ParentHash: "0xb5"}))
+
+	// The write failed, so the next head has to cover height 6 again.
+	sink.onBlockErr = nil
+	require.NoError(t, ing.processBlock(context.Background(), &Block{Number: 8, Hash: "0xb8", ParentHash: "0xb7"}))
+
+	blocks, _, _ := sink.snapshot()
+	var got []uint64
+	for _, b := range blocks {
+		got = append(got, b.Number)
+	}
+	assert.Equal(t, []uint64{6, 7, 8}, got, "the failed height must be retried, not skipped")
+}
+
 // TestIngestor_ProcessBlock_NoReorgOnFirstBlock proves the very first
 // block the ingestor ever sees is dispatched plainly, with no reorg
 // reported.
@@ -403,6 +507,34 @@ func TestIngestor_Run_StopsOnContextCancel(t *testing.T) {
 		assert.ErrorIs(t, err, context.Canceled)
 	case <-time.After(time.Second):
 		t.Fatal("Run did not return after context cancel")
+	}
+}
+
+// TestIngestor_Run_StopsWhenTheSinkHalts proves a halted sink actually
+// stops the indexer. Halting means the index can no longer be proven
+// consistent, so every subsequent write is refused — and Run's whole
+// design is to survive failures by retrying, which here would mean
+// spinning forever, logging an error per head and indexing nothing.
+// Returning hands the decision to whoever supervises the process, which is
+// the entire point of halting.
+func TestIngestor_Run_StopsWhenTheSinkHalts(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &fakeSink{onBlockErr: fmt.Errorf("%w: fork deeper than the lookback window", ErrPipelineHalted)}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+	ing.reconnectDelay = time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- ing.Run(ctx) }()
+
+	client.blocksCh <- &Block{Number: 1, Hash: "0xb1", ParentHash: "0xb0", Timestamp: time.Now()}
+
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, ErrPipelineHalted)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run kept retrying after the sink halted")
 	}
 }
 

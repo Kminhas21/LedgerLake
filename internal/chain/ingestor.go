@@ -2,6 +2,7 @@ package chain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -50,9 +51,17 @@ type ReorgEvent struct {
 // this interface exists to keep out of the ingestor. So the ingestor
 // dispatches blocks in order and Pipeline.OnBlock runs each one through
 // the ReorgDetector, calling OnReorg itself once the rollback is durable.
+//
+// A block arrives together with all of its Swap logs, in one call, and
+// that is a correctness requirement rather than a convenience. The sink
+// records a block's presence as the marker for "this height is ingested";
+// if the block row could commit while its logs were still to come, a crash
+// in between would leave a height that looks complete but has lost its
+// swaps, and no later pass could tell. Handing the sink everything at once
+// lets it write the whole height atomically, which is what makes recorded
+// history safe to resume from.
 type EventSink interface {
-	OnBlock(ctx context.Context, b *Block) error
-	OnLog(ctx context.Context, b *Block, l Log) error
+	OnBlock(ctx context.Context, b *Block, logs []Log) error
 	OnReorg(ctx context.Context, ev ReorgEvent) error
 }
 
@@ -136,10 +145,37 @@ func NewIngestor(client RPCClient, sink EventSink, poolAddr string, logger *slog
 // The rewind is applied by the next processBlock, and only ever moves the
 // cursor backwards: if several reorgs are resolved before then, the lowest
 // target wins, so no height can be skipped forward.
+//
+// This handles the in-process case only. It is a live request held in
+// memory, so a crash erases it — which is why it is not what the design
+// relies on for correctness. Recorded history is: the same rollback that
+// creates the need for a rewind also deletes the abandoned fork's blocks
+// rows, so store.ResumePoint finds the identical range on the next start.
+// RewindTo just saves a restart from being needed.
 func (i *Ingestor) RewindTo(n uint64) {
 	if !i.hasRewind || n < i.rewindTarget {
 		i.rewindTarget, i.hasRewind = n, true
 	}
+}
+
+// SeedCursor sets the ingestor's backfill cursor to n at startup, so the
+// first head it receives backfills everything above n instead of being
+// treated as the beginning of history.
+//
+// This is the counterpart to RewindTo, and it is a separate method because
+// it answers a different question. RewindTo asks "go back to here", and
+// refuses to move forward — which on a freshly built Ingestor, whose
+// cursor is 0, means it can never set anything at all. SeedCursor states
+// where ingestion is resuming from, which is only knowable from the store
+// and only meaningful before the first head arrives.
+//
+// Callers pass store.ResumePoint's answer. Leaving it unseeded is what a
+// genuine first-ever start does: with a zero cursor the ingestor treats
+// the first head as the start of its history rather than trying to
+// backfill the entire chain behind it.
+func (i *Ingestor) SeedCursor(n uint64) {
+	i.lastBlock = n
+	i.hasRewind = false
 }
 
 // verifyChainID confirms the connected node is actually Base mainnet
@@ -177,6 +213,15 @@ func (i *Ingestor) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		// The one sink failure the ingestor must not shrug off. A halted
+		// sink refuses every write, so retrying the subscription would
+		// spin forever, logging an error per head and indexing nothing.
+		// Returning hands the decision to whoever supervises the process,
+		// which is the point of halting in the first place.
+		if errors.Is(err, ErrPipelineHalted) {
+			i.logger.Error("ingestor: sink halted, stopping", "err", err)
+			return err
+		}
 		i.logger.Error("ingestor: subscription lost, will retry",
 			"err", err, "retry_in", i.reconnectDelay)
 		select {
@@ -210,6 +255,12 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 				return fmt.Errorf("ingestor: subscription closed")
 			}
 			if err := i.processBlock(ctx, b); err != nil {
+				if errors.Is(err, ErrPipelineHalted) {
+					return err
+				}
+				// Everything else is logged and left for the next head to
+				// backfill over: the cursor was not advanced, so the
+				// height is still pending.
 				i.logger.Error("ingestor: process block", "err", err, "block", b.Number)
 			}
 		}
@@ -241,11 +292,8 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 // what replaced it.
 func (i *Ingestor) processBlock(ctx context.Context, b *Block) error {
 	from := i.lastBlock
-	if i.hasRewind {
-		if i.rewindTarget < from {
-			from = i.rewindTarget
-		}
-		i.hasRewind = false
+	if i.hasRewind && i.rewindTarget < from {
+		from = i.rewindTarget
 	}
 
 	if from != 0 && b.Number > from+1 {
@@ -260,24 +308,43 @@ func (i *Ingestor) processBlock(ctx context.Context, b *Block) error {
 		}
 	}
 
+	// The rewind is cleared only once the range it asked for has actually
+	// been filled. Clearing it up front loses it the moment a backfill
+	// fails partway — and a node that cannot yet serve a height on the new
+	// fork is the *normal* condition right after a reorg, not an exotic
+	// one. The request would be gone, the next head would backfill from
+	// the cursor instead, and those heights would be skipped for good with
+	// no error ever raised again.
+	i.hasRewind = false
+
 	return i.dispatchBlock(ctx, b)
 }
 
-// dispatchBlock sends one block and its pool Swap logs to the sink, then
-// records it as the new tip for the next call's gap check.
+// dispatchBlock sends one block together with its pool Swap logs to the
+// sink, then records it as the new tip for the next call's gap check.
+//
+// The logs are fetched before the sink is called, and any failure —
+// fetching them or writing them — returns without advancing the cursor.
+// Both details are load-bearing. The cursor is what tells the next head
+// whether a height still needs ingesting, so advancing it past a height
+// whose data did not land is how swaps get lost silently: nothing errors,
+// nothing retries, and the missing rows are indistinguishable from a
+// block that genuinely had no swaps. Leaving the cursor where it is turns
+// the same failure into a gap the next head backfills over, and the
+// sink's writes are keyed so re-delivering a height that partly succeeded
+// costs nothing.
+//
+// A permanently undecodable log therefore retries on every head rather
+// than being dropped. That is deliberate: a loud, visible stall is
+// recoverable by a human, and silent data loss is not.
 func (i *Ingestor) dispatchBlock(ctx context.Context, b *Block) error {
-	if err := i.sink.OnBlock(ctx, b); err != nil {
-		return fmt.Errorf("sink OnBlock: %w", err)
-	}
-
 	logs, err := i.client.Logs(ctx, b.Number, b.Number, i.poolAddr)
 	if err != nil {
 		return fmt.Errorf("getLogs %d: %w", b.Number, err)
 	}
-	for _, l := range logs {
-		if err := i.sink.OnLog(ctx, b, l); err != nil {
-			i.logger.Error("ingestor: sink OnLog", "err", err, "block", b.Number, "log_index", l.LogIndex)
-		}
+
+	if err := i.sink.OnBlock(ctx, b, logs); err != nil {
+		return fmt.Errorf("sink OnBlock %d: %w", b.Number, err)
 	}
 
 	i.lastBlock = b.Number
