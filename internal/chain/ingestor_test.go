@@ -88,6 +88,15 @@ func (f *fakeRPCClient) addLog(blockNumber uint64, l Log) {
 	f.logsByBlock[blockNumber] = append(f.logsByBlock[blockNumber], l)
 }
 
+// setLogs replaces everything the fake node reports at a height, which is
+// what a node does after a reorg: eth_getLogs answers for whichever block
+// is canonical there now, not for the one that used to be.
+func (f *fakeRPCClient) setLogs(blockNumber uint64, logs ...Log) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.logsByBlock[blockNumber] = logs
+}
+
 // fakeSink is a test double for EventSink that records every call it
 // receives so tests can assert on ordering and content without a real
 // Postgres-backed sink.
@@ -247,14 +256,24 @@ func TestIngestor_ProcessBlock_BackfillsGap(t *testing.T) {
 	assert.Empty(t, reorgs, "a contiguous, gap-backfilled sequence must not report a reorg")
 }
 
-// TestIngestor_ProcessBlock_DetectsReorgAfterGapBackfill proves a genuine
-// reorg is still detected when it coincides with a gap: blocks 6 and 7
-// backfill in cleanly (contiguous with block 5, the last dispatched
-// block), but the newly arrived head (block 8) claims a parent that
-// doesn't match the just-backfilled block 7 — i.e. the tip itself forked
-// on the very last step. This must fire exactly one reorg, distinguishing
-// it from the all-contiguous case in TestIngestor_ProcessBlock_BackfillsGap.
-func TestIngestor_ProcessBlock_DetectsReorgAfterGapBackfill(t *testing.T) {
+// TestIngestor_ProcessBlock_ForkedTipStillDispatchesInOrder covers the
+// scenario that used to prove the ingestor's own reorg check: a gap, then
+// a head whose parent isn't the block just backfilled below it.
+//
+// What the ingestor owes the sink here has changed. It used to report a
+// ReorgEvent of its own with CommonAncestor hardcoded to NewTip-1 and
+// Depth to 1, which under-orphans every fork deeper than one block; that
+// check is retired (see ReorgEvent's doc comment) and reorg detection now
+// belongs to Pipeline, which runs each dispatched block through
+// ReorgDetector. So this test asserts what the ingestor is still
+// responsible for — delivering 5, 6, 7 and 8 to the sink in ascending
+// order, which is precisely what the detector needs to find the fork — and
+// that it invents no reorg event of its own.
+//
+// The fixture is physically realizable: 0xb8-fork's parent 0xb7-fork is a
+// real block at height 7 on the competing chain, itself parented on the
+// unchanged 0xb6.
+func TestIngestor_ProcessBlock_ForkedTipStillDispatchesInOrder(t *testing.T) {
 	client := newFakeRPCClient()
 	sink := &fakeSink{}
 	ing := NewIngestor(client, sink, "0xpool", testLogger())
@@ -264,60 +283,87 @@ func TestIngestor_ProcessBlock_DetectsReorgAfterGapBackfill(t *testing.T) {
 
 	client.addBlock(&Block{Number: 6, Hash: "0xb6", ParentHash: "0xb5", Timestamp: time.Now()})
 	client.addBlock(&Block{Number: 7, Hash: "0xb7", ParentHash: "0xb6", Timestamp: time.Now()})
-	// Block 8 arrives claiming a parent that is NOT the just-backfilled
-	// 0xb7 — the tip forked even though the backfilled gap (6, 7) chains
-	// together cleanly.
-	b8 := &Block{Number: 8, Hash: "0xb8-fork", ParentHash: "0xNOT-b7", Timestamp: time.Now()}
+	// Block 8 arrives on a chain that forked at height 7: its parent is
+	// 0xb7-fork, not the 0xb7 the backfill just delivered.
+	b8 := &Block{Number: 8, Hash: "0xb8-fork", ParentHash: "0xb7-fork", Timestamp: time.Now()}
 
 	require.NoError(t, ing.processBlock(context.Background(), b8))
 
 	blocks, _, reorgs := sink.snapshot()
 	require.Len(t, blocks, 4) // 5, 6, 7 backfilled + 8 dispatched
-	require.Len(t, reorgs, 1)
-	assert.Equal(t, uint64(7), reorgs[0].OldTip, "OldTip must be the true immediate predecessor (7), not the pre-gap tip (5)")
-	assert.Equal(t, uint64(8), reorgs[0].NewTip)
+	assert.Equal(t, []uint64{5, 6, 7, 8}, []uint64{
+		blocks[0].Number, blocks[1].Number, blocks[2].Number, blocks[3].Number,
+	})
+	assert.Equal(t, "0xb8-fork", blocks[3].Hash)
+	assert.Empty(t, reorgs, "reorg detection belongs to the sink now; the ingestor must not guess at one")
 }
 
-// TestIngestor_ProcessBlock_DetectsTipReorg proves that when a new head's
-// ParentHash doesn't match the hash of the block we last dispatched, the
-// ingestor recognizes the previous tip was reorged out: it notifies both
-// the sink (via EventSink.OnReorg) and any callback registered through
-// OnReorg, before dispatching the new head.
-func TestIngestor_ProcessBlock_DetectsTipReorg(t *testing.T) {
+// TestIngestor_ProcessBlock_NeverGuessesAtReorgs is the direct regression
+// test for the retirement. A head whose parent is not the previously
+// dispatched block is exactly the condition the old tip-only check fired
+// on, and firing it produced a ReorgEvent claiming Depth 1 whatever the
+// truth was. The ingestor has no way to know the real depth from a
+// newHeads subscription, so it must report nothing at all rather than
+// something wrong.
+func TestIngestor_ProcessBlock_NeverGuessesAtReorgs(t *testing.T) {
 	client := newFakeRPCClient()
 	sink := &fakeSink{}
 	ing := NewIngestor(client, sink, "0xpool", testLogger())
 
-	var mu sync.Mutex
-	var callbackEvents []ReorgEvent
-	ing.OnReorg(func(ev ReorgEvent) {
-		mu.Lock()
-		defer mu.Unlock()
-		callbackEvents = append(callbackEvents, ev)
-	})
-
 	b10 := &Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9", Timestamp: time.Now()}
 	require.NoError(t, ing.processBlock(context.Background(), b10))
 
-	// A new block 11 arrives, but its parent is NOT 0xb10 — the tip we
-	// just processed was reorged out and replaced.
-	b11 := &Block{Number: 11, Hash: "0xb11", ParentHash: "0xNOT-b10", Timestamp: time.Now()}
+	// Block 11 arrives on a chain that forked at height 10.
+	b11 := &Block{Number: 11, Hash: "0xb11-fork", ParentHash: "0xb10-fork", Timestamp: time.Now()}
 	require.NoError(t, ing.processBlock(context.Background(), b11))
 
-	_, _, reorgs := sink.snapshot()
-	require.Len(t, reorgs, 1)
-	assert.Equal(t, uint64(10), reorgs[0].OldTip)
-	assert.Equal(t, uint64(11), reorgs[0].NewTip)
-
-	mu.Lock()
-	defer mu.Unlock()
-	require.Len(t, callbackEvents, 1)
-	assert.Equal(t, reorgs[0], callbackEvents[0])
+	blocks, _, reorgs := sink.snapshot()
+	require.Len(t, blocks, 2, "both heads still reach the sink, which is what lets it resolve the fork")
+	assert.Empty(t, reorgs)
 }
 
-// TestIngestor_ProcessBlock_NoReorgOnFirstBlock proves the reorg check
-// doesn't fire on the very first block the ingestor ever sees (there is no
-// previous tip to compare against, so nothing should be reported).
+// TestIngestor_RewindTo_OnlyEverMovesBackwards proves the rewind cursor
+// cannot be used to skip heights. A rewind exists to re-fetch blocks a
+// reorg emptied out, so a target at or above where the ingestor already
+// is has nothing to re-fetch — and honouring it would silently drop every
+// block in between, which is the exact failure mode backfilling exists to
+// prevent. When two reorgs resolve before the next head, the deeper one
+// wins.
+func TestIngestor_RewindTo_OnlyEverMovesBackwards(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &fakeSink{}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+
+	for n := uint64(1); n <= 5; n++ {
+		client.addBlock(&Block{Number: n, Hash: fmt.Sprintf("0xb%d", n), ParentHash: fmt.Sprintf("0xb%d", n-1)})
+	}
+	require.NoError(t, ing.processBlock(context.Background(), &Block{Number: 5, Hash: "0xb5", ParentHash: "0xb4"}))
+
+	ing.RewindTo(4)
+	ing.RewindTo(2) // deeper: this one must win
+	ing.RewindTo(9) // forwards: must be ignored
+
+	require.NoError(t, ing.processBlock(context.Background(), &Block{Number: 6, Hash: "0xb6", ParentHash: "0xb5"}))
+
+	blocks, _, _ := sink.snapshot()
+	var got []uint64
+	for _, b := range blocks {
+		got = append(got, b.Number)
+	}
+	assert.Equal(t, []uint64{5, 3, 4, 5, 6}, got,
+		"the backfill must restart just above the deepest rewind target")
+
+	// The rewind is consumed once: the next head backfills from the tip
+	// again, not from block 2 forever.
+	require.NoError(t, ing.processBlock(context.Background(), &Block{Number: 7, Hash: "0xb7", ParentHash: "0xb6"}))
+	blocks, _, _ = sink.snapshot()
+	assert.Equal(t, uint64(7), blocks[len(blocks)-1].Number)
+	assert.Len(t, blocks, 6, "no second backfill; the rewind was already applied")
+}
+
+// TestIngestor_ProcessBlock_NoReorgOnFirstBlock proves the very first
+// block the ingestor ever sees is dispatched plainly, with no reorg
+// reported.
 func TestIngestor_ProcessBlock_NoReorgOnFirstBlock(t *testing.T) {
 	client := newFakeRPCClient()
 	sink := &fakeSink{}

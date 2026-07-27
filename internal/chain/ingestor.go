@@ -14,29 +14,23 @@ const defaultReconnectDelay = 5 * time.Second
 
 // ReorgEvent describes a detected chain reorganization: the tip we thought
 // was canonical got replaced by a different block.
+//
+// Only ReorgDetector (reorg.go) produces these. The ingestor used to build
+// one itself, from the single fact a newHeads subscription gives it — the
+// arriving head's parent hash — which meant CommonAncestor was always
+// NewTip-1 and Depth always 1, no matter how deep the fork really went. A
+// sink feeding that into store.MarkOrphaned(CommonAncestor+1, OldTip)
+// would under-orphan every reorg deeper than one block, leaving abandoned
+// rows marked canonical forever. That check is retired: the detector walks
+// the new fork block by block, following parent hashes, until it reaches a
+// block both chains provably share, so the values below are measured
+// rather than assumed.
 type ReorgEvent struct {
 	OldTip uint64
 	NewTip uint64
 	// CommonAncestor is the highest block both the old and new chain
-	// agree on. The ingestor only ever sees the *new* head's immediate
-	// parent — it has no way to know, from a newHeads subscription alone,
-	// how many blocks back the fork actually goes. So this is a lower
-	// bound (NewTip-1), not a verified common ancestor; a component that
-	// walks stored chain history (comparing against the blocks table) is
-	// needed to find the real one and to figure out Depth precisely.
-	//
-	// TODO(Task 6): that component is ReorgDetector (reorg.go). The
-	// provisional event built in processBlock below is a stopgap only —
-	// a sink that wires OnReorg straight into
-	// store.MarkOrphaned(ev.CommonAncestor+1, ev.OldTip) using *this*
-	// event will under-orphan any fork deeper than one block, because
-	// CommonAncestor here is always NewTip-1 regardless of true depth.
-	// Task 6's EventSink should run new blocks through ReorgDetector —
-	// which walks the new fork block by block, following parent hashes,
-	// until it reaches a block both chains provably share — and use *its*
-	// ReorgEvent for any MarkOrphaned call, not this hardcoded one.
-	// NewReorgDetector needs a chain.BlockFetcher for that walk; *Client
-	// already satisfies it.
+	// provably agree on — a height at which two chained, verified hashes
+	// were compared and found equal.
 	CommonAncestor uint64
 	Depth          int
 	DetectedAt     time.Time
@@ -46,10 +40,16 @@ type ReorgEvent struct {
 // chain. It is an interface — not a direct dependency on *store.Store —
 // so the ingestor never has to know about Postgres, transactions, or SQL:
 // it just calls OnBlock/OnLog/OnReorg and lets whatever is on the other
-// side (a Postgres-backed sink in production, a fake in tests) decide what
-// to do with them. That keeps the ingestor testable without a database and
-// keeps "how do we write to the store" out of the "how do we follow the
-// chain" logic.
+// side (Pipeline in production, a fake in tests) decide what to do with
+// them. That keeps the ingestor testable without a database and keeps "how
+// do we write to the store" out of the "how do we follow the chain" logic.
+//
+// Reorg detection lives on the sink's side of this interface, not the
+// ingestor's: resolving a reorg means orphaning stored rows and versioning
+// that rollback in one transaction, which is exactly the store knowledge
+// this interface exists to keep out of the ingestor. So the ingestor
+// dispatches blocks in order and Pipeline.OnBlock runs each one through
+// the ReorgDetector, calling OnReorg itself once the rollback is durable.
 type EventSink interface {
 	OnBlock(ctx context.Context, b *Block) error
 	OnLog(ctx context.Context, b *Block, l Log) error
@@ -80,13 +80,21 @@ type Ingestor struct {
 
 	reconnectDelay time.Duration
 
-	// lastBlock/lastHash track the most recently dispatched block, used
-	// both to detect gaps that need backfilling and to notice when the
-	// chain has reorganized out from under us (see processBlock).
+	// lastBlock is the height of the most recently dispatched block, used
+	// to detect gaps that need backfilling (see processBlock). It is
+	// advanced only after a block has been dispatched successfully, so a
+	// sink error leaves the gap open and the next head backfills over it.
 	lastBlock uint64
-	lastHash  string
 
-	reorgCallbacks []func(ReorgEvent)
+	// rewindTarget/hasRewind hold a pending backfill rewind requested by
+	// RewindTo, consumed by the next processBlock. It is kept separate
+	// from lastBlock rather than just lowering it, because RewindTo is
+	// called from inside a dispatch — the sink resolves the reorg while
+	// OnBlock is still running — and that dispatch sets lastBlock to the
+	// block it just delivered on the way out, which would overwrite the
+	// rewind on the spot.
+	rewindTarget uint64
+	hasRewind    bool
 }
 
 // NewIngestor builds an Ingestor that will read new blocks and pool
@@ -104,12 +112,34 @@ func NewIngestor(client RPCClient, sink EventSink, poolAddr string, logger *slog
 	}
 }
 
-// OnReorg registers a callback invoked whenever the ingestor notifies its
-// sink of a reorg. This exists for callers that only want to observe
-// reorgs (metrics, alerting, logging) without implementing the full
-// EventSink interface just to get at OnReorg.
-func (i *Ingestor) OnReorg(fn func(ReorgEvent)) {
-	i.reorgCallbacks = append(i.reorgCallbacks, fn)
+// RewindTo moves the ingestor's backfill cursor back to block n, so the
+// next head it receives backfills everything above n instead of trusting
+// that those heights are already ingested.
+//
+// This is how a resolved reorg gets *re-ingested*, which is a separate job
+// from rolling it back. The sink's rollback marks the abandoned fork's
+// swap rows orphaned and deletes its blocks rows, leaving every height
+// between the common ancestor and the old tip empty — but nothing has
+// fetched the blocks that replaced them, and the ingestor's cursor still
+// sits at the old tip, so its gap check sees no gap. Rewinding to the
+// common ancestor turns those heights back into a gap the ordinary
+// backfill path fills in. Re-delivering blocks that were already stored is
+// harmless: both AppendBlock and AppendSwapEvent are keyed so a repeat
+// insert does nothing.
+//
+// Wire it to the sink's reorg notifications once, at startup:
+//
+//	pipeline.WatchReorgs(func(ev chain.ReorgEvent) {
+//		ingestor.RewindTo(ev.CommonAncestor)
+//	})
+//
+// The rewind is applied by the next processBlock, and only ever moves the
+// cursor backwards: if several reorgs are resolved before then, the lowest
+// target wins, so no height can be skipped forward.
+func (i *Ingestor) RewindTo(n uint64) {
+	if !i.hasRewind || n < i.rewindTarget {
+		i.rewindTarget, i.hasRewind = n, true
+	}
 }
 
 // verifyChainID confirms the connected node is actually Base mainnet
@@ -186,8 +216,8 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 	}
 }
 
-// processBlock ingests one newly-arrived block, first backfilling any gap
-// and reporting any tip reorg it implies.
+// processBlock ingests one newly-arrived block, backfilling any gap ahead
+// of it first.
 //
 // A gap shows up whenever this block's number is more than one past the
 // last block processed: the WebSocket subscription dropped and
@@ -197,24 +227,29 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 // fetched by number and dispatched exactly like a live block, so the sink
 // never sees a hole in block_number.
 //
-// A tip reorg shows up when the new block's ParentHash doesn't match the
-// hash of its true immediate predecessor (block b.Number-1) that we
-// dispatched: the tip we thought was canonical just got replaced. This is
-// a best-effort, tip-only signal (see ReorgEvent.CommonAncestor) —
-// detecting reorgs that go deeper than one block, by comparing against
-// stored chain history, is a separate component's job, not this loop's.
+// Backfilling in ascending order is what makes reorg detection possible
+// downstream: the sink's ReorgDetector compares each arriving block
+// against the block it recorded one height below, so it needs the blocks
+// in chain order, not just the heads that happened to survive a
+// reconnect. When a reorg coincides with a gap, the fork therefore
+// surfaces on the first backfilled block that conflicts — which is the
+// earliest point at which it can be resolved correctly.
 //
-// The backfill runs first, on purpose: it is what makes i.lastHash the
-// hash of b.Number-1 (the block immediately before b) rather than
-// whatever block we last happened to dispatch before a gap. Checking the
-// reorg condition before backfilling compares b against a block that
-// isn't its parent at all — b.Number-1, not i.lastBlock — which is
-// guaranteed to look like a mismatch on every ordinary multi-block gap
-// (e.g. after any WebSocket reconnect that missed a block) and fires a
-// false "reorg" even on a perfectly contiguous chain.
+// This loop deliberately does *no* reorg detection of its own. It used to
+// compare b.ParentHash against the previously dispatched hash and report a
+// depth-1 reorg on any mismatch; see ReorgEvent for why that was wrong and
+// what replaced it.
 func (i *Ingestor) processBlock(ctx context.Context, b *Block) error {
-	if i.lastBlock != 0 && b.Number > i.lastBlock+1 {
-		for n := i.lastBlock + 1; n < b.Number; n++ {
+	from := i.lastBlock
+	if i.hasRewind {
+		if i.rewindTarget < from {
+			from = i.rewindTarget
+		}
+		i.hasRewind = false
+	}
+
+	if from != 0 && b.Number > from+1 {
+		for n := from + 1; n < b.Number; n++ {
 			gapBlock, err := i.client.BlockByNumber(ctx, n)
 			if err != nil {
 				return fmt.Errorf("ingestor: backfill block %d: %w", n, err)
@@ -225,34 +260,11 @@ func (i *Ingestor) processBlock(ctx context.Context, b *Block) error {
 		}
 	}
 
-	if i.lastHash != "" && b.ParentHash != i.lastHash {
-		i.notifyReorg(ctx, ReorgEvent{
-			OldTip:         i.lastBlock,
-			NewTip:         b.Number,
-			CommonAncestor: b.Number - 1,
-			Depth:          1,
-			DetectedAt:     time.Now(),
-		})
-	}
-
 	return i.dispatchBlock(ctx, b)
 }
 
-// notifyReorg tells the sink about a detected reorg and fans it out to
-// every callback registered via OnReorg. A sink error is logged, not
-// returned: a reorg notification failing to persist shouldn't stop the
-// ingestor from continuing to follow the (new) canonical chain.
-func (i *Ingestor) notifyReorg(ctx context.Context, ev ReorgEvent) {
-	if err := i.sink.OnReorg(ctx, ev); err != nil {
-		i.logger.Error("ingestor: sink OnReorg", "err", err)
-	}
-	for _, fn := range i.reorgCallbacks {
-		fn(ev)
-	}
-}
-
 // dispatchBlock sends one block and its pool Swap logs to the sink, then
-// records it as the new tip for the next call's gap/reorg checks.
+// records it as the new tip for the next call's gap check.
 func (i *Ingestor) dispatchBlock(ctx context.Context, b *Block) error {
 	if err := i.sink.OnBlock(ctx, b); err != nil {
 		return fmt.Errorf("sink OnBlock: %w", err)
@@ -269,6 +281,5 @@ func (i *Ingestor) dispatchBlock(ctx context.Context, b *Block) error {
 	}
 
 	i.lastBlock = b.Number
-	i.lastHash = b.Hash
 	return nil
 }

@@ -41,7 +41,7 @@ func seedChain(t *testing.T, s *Store, from, to uint64) {
 			if err := AppendBlock(context.Background(), tx, newTestBlock(n)); err != nil {
 				return err
 			}
-			if err := AppendSwapEvent(context.Background(), tx, newTestSwapEvent(n, 0)); err != nil {
+			if _, err := AppendSwapEvent(context.Background(), tx, newTestSwapEvent(n, 0)); err != nil {
 				return err
 			}
 		}
@@ -438,7 +438,7 @@ func TestMarkOrphaned_ThenReingest_CanonicalQueryReturnsOnlyNewFork(t *testing.T
 			}
 			newEvent := newTestSwapEvent(n, 0)
 			newEvent.BlockHash += "-fork"
-			if err := AppendSwapEvent(ctx, tx, newEvent); err != nil {
+			if _, err := AppendSwapEvent(ctx, tx, newEvent); err != nil {
 				return err
 			}
 		}

@@ -84,8 +84,14 @@ func AppendBlock(ctx context.Context, tx *sql.Tx, b *Block) error {
 // (e.g. the ingestor re-fetches a block during gap backfill after a
 // reconnect) inserts nothing the second time instead of erroring or
 // duplicating the row.
-func AppendSwapEvent(ctx context.Context, tx *sql.Tx, e *SwapEvent) error {
-	_, err := tx.ExecContext(ctx, `
+//
+// It returns how many rows were actually inserted — 1 for a new log, 0 for
+// one already stored. Callers need that distinction to keep commit_log
+// honest: commit_log rows are permanent, so recording an 'append' version
+// for a retry that inserted nothing would leave the ledger's history
+// claiming a write that never happened.
+func AppendSwapEvent(ctx context.Context, tx *sql.Tx, e *SwapEvent) (int, error) {
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO swap_events
 		  (block_number, block_hash, parent_hash, log_index, tx_hash,
 		   pool_address, sender, amount0, amount1, sqrt_price_x96, tick, liquidity,
@@ -95,9 +101,13 @@ func AppendSwapEvent(ctx context.Context, tx *sql.Tx, e *SwapEvent) error {
 	`, e.BlockNumber, e.BlockHash, e.ParentHash, e.LogIndex, e.TxHash, e.Pool, e.Sender,
 		e.Amount0, e.Amount1, e.SqrtPX96, e.Tick, e.Liquidity, e.BlockTimestamp)
 	if err != nil {
-		return fmt.Errorf("store: append swap event: %w", err)
+		return 0, fmt.Errorf("store: append swap event: %w", err)
 	}
-	return nil
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("store: append swap event: rows affected: %w", err)
+	}
+	return int(rows), nil
 }
 
 // RecordCommit appends one row to commit_log describing a write operation

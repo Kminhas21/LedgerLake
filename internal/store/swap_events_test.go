@@ -33,7 +33,8 @@ func TestAppendAndQuerySwapEvent(t *testing.T) {
 		if err := AppendBlock(ctx, tx, newTestBlock(100)); err != nil {
 			return err
 		}
-		return AppendSwapEvent(ctx, tx, newTestSwapEvent(100, 0))
+		_, err := AppendSwapEvent(ctx, tx, newTestSwapEvent(100, 0))
+		return err
 	})
 	require.NoError(t, err)
 
@@ -76,7 +77,8 @@ func TestAppendSwapEvent_DoesNotDependOnBlocksRow(t *testing.T) {
 	ev := newTestSwapEvent(200, 0)
 	// No AppendBlock(200) call: the blocks table has no row for height 200.
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		return AppendSwapEvent(ctx, tx, ev)
+		_, err := AppendSwapEvent(ctx, tx, ev)
+		return err
 	})
 	require.NoError(t, err)
 
@@ -109,13 +111,27 @@ func TestAppendSwapEvent_DuplicateIsNoOp(t *testing.T) {
 	require.NoError(t, err)
 
 	ev := newTestSwapEvent(300, 0)
-	insertTwice := func() error {
-		return s.WithTx(ctx, func(tx *sql.Tx) error {
-			return AppendSwapEvent(ctx, tx, ev)
+	insert := func() (int, error) {
+		var inserted int
+		err := s.WithTx(ctx, func(tx *sql.Tx) error {
+			var err error
+			inserted, err = AppendSwapEvent(ctx, tx, ev)
+			return err
 		})
+		return inserted, err
 	}
-	require.NoError(t, insertTwice())
-	require.NoError(t, insertTwice())
+
+	// The returned count is what tells a caller whether anything actually
+	// changed. The pipeline uses it to decide whether the append deserves a
+	// commit_log version, and a permanent version claiming a write that
+	// inserted nothing would misdescribe the ledger's history forever.
+	inserted, err := insert()
+	require.NoError(t, err)
+	assert.Equal(t, 1, inserted)
+
+	inserted, err = insert()
+	require.NoError(t, err)
+	assert.Equal(t, 0, inserted, "a redelivered log inserts nothing the second time")
 
 	var count int
 	err = s.DB.QueryRowContext(ctx,
