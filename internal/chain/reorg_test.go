@@ -44,6 +44,14 @@ func (f *fakeFetcher) add(b *Block) *fakeFetcher {
 
 func (f *fakeFetcher) BlockByHash(ctx context.Context, hash string) (*Block, error) {
 	f.calls = append(f.calls, hash)
+	// A real client's HTTP/JSON-RPC round trip fails when the context is
+	// already cancelled or past its deadline, so the fake must too. Without
+	// this, a fake that just reads a map silently accepts an expired
+	// context — and any test about timeout plumbing becomes vacuous,
+	// passing whether the deadline is computed correctly or not at all.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if f.hook != nil {
 		return f.hook(ctx, hash)
 	}
