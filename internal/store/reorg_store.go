@@ -139,16 +139,6 @@ func countFinalized(ctx context.Context, tx *sql.Tx, fromBlock, toBlock uint64) 
 	return n, err
 }
 
-// LastKnownBlock returns the highest block number and hash this store has
-// recorded, or (0, "", nil) if the blocks table is empty — an empty
-// history is a legitimate starting state (e.g. before the first block has
-// ever been ingested), not an error.
-//
-// This reads from the blocks table rather than swap_events on purpose: a
-// block with zero Uniswap V3 swaps still gets an AppendBlock row but
-// never a swap_events row, so deriving "the last block we know about"
-// from swap_events would silently skip swap-less blocks and report a
-// height that's too low.
 // ResumePoint returns the highest block below which recorded history has
 // no holes — the end of the contiguous run of blocks rows starting at the
 // lowest height on record — together with that block's hash. An empty
@@ -173,6 +163,13 @@ func countFinalized(ctx context.Context, tx *sql.Tx, fromBlock, toBlock uint64) 
 // The query asks for the lowest recorded height that has no successor.
 // With no holes that is simply the maximum; with a hole it is the block
 // just below the first one.
+//
+// What this function does *not* do is make its own answer true. It reports
+// where the un-ingested range begins; something has to actually clear that
+// range, or rows left above the hole survive re-ingestion (AppendBlock's
+// ON CONFLICT (block_number) DO NOTHING preserves whatever is already
+// there). That is the caller's job — see chain.Pipeline.Resume, which
+// discards everything above this height in the same transaction.
 func (s *Store) ResumePoint(ctx context.Context, tx *sql.Tx) (uint64, string, error) {
 	var n uint64
 	var h string
@@ -194,8 +191,11 @@ func (s *Store) ResumePoint(ctx context.Context, tx *sql.Tx) (uint64, string, er
 	return n, h, nil
 }
 
-// RecentBlocks returns up to limit blocks at or below upTo, in ascending
-// height order.
+// RecentBlocks returns the run of up to limit blocks ending at upTo that
+// provably links — each row's parent_hash is the hash of the row one
+// height below it — oldest first. It stops at the first height that is
+// missing or does not link, and returns nothing at all when no block is
+// recorded at upTo itself.
 //
 // It exists to rebuild a ReorgDetector's in-memory ring after a restart.
 // Seeding that ring with a single block is not enough: the ancestor walk
@@ -206,16 +206,35 @@ func (s *Store) ResumePoint(ctx context.Context, tx *sql.Tx) (uint64, string, er
 // same head, every restart. The blocks table already stores parent_hash,
 // so handing back a window of real history costs one query and makes the
 // walk work to its full lookback depth immediately.
+//
+// The linking is enforced by the recursive walk below rather than assumed
+// from the caller's choice of upTo. An earlier version selected
+// `block_number <= upTo ORDER BY block_number DESC LIMIT n`, which
+// guarantees neither contiguity nor linkage: it happened to be correct
+// only because Resume always passes ResumePoint. Seeding the detector's
+// ring is exactly the wrong place to trust a happens-to-hold property —
+// the ring is what every later reorg is judged against, so a single
+// non-linking pair recorded in blocks would be replayed into memory as if
+// it were real chain history.
 func (s *Store) RecentBlocks(ctx context.Context, tx *sql.Tx, upTo uint64, limit int) ([]Block, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
 	rows, err := tx.QueryContext(ctx, `
+		WITH RECURSIVE walk AS (
+			SELECT block_number, block_hash, parent_hash, timestamp, 1 AS depth
+			FROM blocks
+			WHERE block_number = $1
+		  UNION ALL
+			SELECT b.block_number, b.block_hash, b.parent_hash, b.timestamp, walk.depth + 1
+			FROM blocks b
+			JOIN walk ON b.block_number = walk.block_number - 1
+			         AND b.block_hash = walk.parent_hash
+			WHERE walk.depth < $2
+		)
 		SELECT block_number, block_hash, parent_hash, timestamp
-		FROM blocks
-		WHERE block_number <= $1
-		ORDER BY block_number DESC
-		LIMIT $2
+		FROM walk
+		ORDER BY block_number
 	`, upTo, limit)
 	if err != nil {
 		return nil, fmt.Errorf("store: recent blocks: %w", err)
@@ -233,14 +252,49 @@ func (s *Store) RecentBlocks(ctx context.Context, tx *sql.Tx, upTo uint64, limit
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: recent blocks: %w", err)
 	}
-	// The query descends so LIMIT keeps the newest rows; the caller wants
-	// them oldest-first, the order the chain was built in.
-	for lo, hi := 0, len(out)-1; lo < hi; lo, hi = lo+1, hi-1 {
-		out[lo], out[hi] = out[hi], out[lo]
-	}
 	return out, nil
 }
 
+// HighestRecordedHeight returns the highest height that appears in either
+// blocks or swap_events, and whether anything is recorded at all.
+//
+// Recovery needs both tables, not just blocks. A committed reorg rollback
+// deletes the abandoned fork's blocks rows but only *relabels* its swap
+// rows, so a height can hold swap_events rows with no blocks row above the
+// resume point — exactly the state a crash right after a rollback leaves
+// behind. Asking blocks alone would under-report the range that still has
+// to be cleared.
+func (s *Store) HighestRecordedHeight(ctx context.Context, tx *sql.Tx) (uint64, bool, error) {
+	var n sql.NullInt64
+	err := tx.QueryRowContext(ctx, `
+		SELECT max(block_number) FROM (
+			SELECT block_number FROM blocks
+			UNION ALL
+			SELECT block_number FROM swap_events
+		) AS recorded
+	`).Scan(&n)
+	if err != nil {
+		return 0, false, fmt.Errorf("store: highest recorded height: %w", err)
+	}
+	if !n.Valid {
+		return 0, false, nil
+	}
+	return uint64(n.Int64), true, nil
+}
+
+// LastKnownBlock returns the highest block number and hash this store has
+// recorded, or (0, "", nil) if the blocks table is empty — an empty
+// history is a legitimate starting state (e.g. before the first block has
+// ever been ingested), not an error.
+//
+// This reads from the blocks table rather than swap_events on purpose: a
+// block with zero Uniswap V3 swaps still gets an AppendBlock row but never
+// a swap_events row, so deriving "the last block we know about" from
+// swap_events would silently skip swap-less blocks and report a height
+// that's too low.
+//
+// It is *not* where an indexer restarts — that is ResumePoint, and after a
+// reorg rollback the two deliberately differ.
 func (s *Store) LastKnownBlock(ctx context.Context, tx *sql.Tx) (uint64, string, error) {
 	var n uint64
 	var h string

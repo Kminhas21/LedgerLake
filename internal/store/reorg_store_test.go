@@ -150,6 +150,94 @@ func TestRecentBlocks_ReturnsAWalkableWindow(t *testing.T) {
 	assert.Len(t, got, 3)
 }
 
+// TestRecentBlocks_StopsAtTheFirstPairThatDoesNotLink is what makes the
+// test above honest. Its assertion — that the returned window links — was
+// previously guaranteed by nothing: the query said
+// `block_number <= upTo ORDER BY block_number DESC LIMIT n`, which returns
+// whatever rows exist at those heights whether or not they chain. It
+// passed only because the caller happened to pass a height below which
+// history was known to be clean.
+//
+// A window is seeded straight into the ReorgDetector's ring, and the ring
+// is what every later reorg is judged against, so a non-linking pair
+// replayed into it would be treated as real chain history. The query now
+// walks parent_hash and stops where the chain stops, which is a property
+// rather than a coincidence.
+func TestRecentBlocks_StopsAtTheFirstPairThatDoesNotLink(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedChain(t, s, 1, 6)
+
+	// Height 4 now holds a block belonging to some other fork: the row is
+	// present, so there is no gap in block_number, but 5's parent_hash no
+	// longer names it.
+	_, err := s.DB.ExecContext(ctx,
+		"UPDATE blocks SET block_hash = '0xother4', parent_hash = '0xother3' WHERE block_number = 4")
+	require.NoError(t, err)
+
+	var got []Block
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		got, err = s.RecentBlocks(ctx, tx, 6, 64)
+		return err
+	}))
+
+	require.Len(t, got, 2, "the walk must stop below the break, not stride over it")
+	assert.Equal(t, uint64(5), got[0].Number)
+	assert.Equal(t, uint64(6), got[1].Number)
+
+	// Nothing recorded at upTo means nothing to walk from.
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		got, err = s.RecentBlocks(ctx, tx, 99, 64)
+		return err
+	}))
+	assert.Empty(t, got)
+}
+
+// TestHighestRecordedHeight_SeesSwapRowsAboveTheLastBlockRow proves the
+// query recovery uses to find what still has to be cleared looks at both
+// tables.
+//
+// A committed reorg rollback deletes the abandoned fork's blocks rows but
+// only relabels its swap rows, so heights above the resume point routinely
+// hold swap_events rows with no blocks row. Asking blocks alone would
+// under-report the range and leave those rows behind.
+func TestHighestRecordedHeight_SeesSwapRowsAboveTheLastBlockRow(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	var top uint64
+	var any bool
+	read := func() {
+		require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+			var err error
+			top, any, err = s.HighestRecordedHeight(ctx, tx)
+			return err
+		}))
+	}
+
+	read()
+	assert.False(t, any, "an empty store records nothing")
+	assert.Zero(t, top)
+
+	seedChain(t, s, 1, 5)
+	// What a rollback of heights 4-5 leaves: the blocks rows are gone, the
+	// swap rows survive as orphaned history.
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := s.MarkOrphaned(ctx, tx, 4, 5)
+		return err
+	}))
+
+	read()
+	require.True(t, any)
+	assert.Equal(t, uint64(5), top, "the orphaned swap rows at height 5 are still recorded history")
+
+	var maxBlockRow uint64
+	require.NoError(t, s.DB.QueryRowContext(ctx, "SELECT max(block_number) FROM blocks").Scan(&maxBlockRow))
+	assert.Equal(t, uint64(3), maxBlockRow, "blocks alone would have answered 3")
+}
+
 // backendPID returns the Postgres backend process id serving tx. The
 // lock-ordering tests below use it to identify one specific connection.
 func backendPID(t *testing.T, tx *sql.Tx) int {

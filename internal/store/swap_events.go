@@ -78,18 +78,30 @@ func AppendBlock(ctx context.Context, tx *sql.Tx, b *Block) error {
 // again to promote its confidence tier or flip status to 'orphaned' on a
 // reorg — never to change any of the values inserted here.
 //
-// ON CONFLICT (block_hash, log_index) DO NOTHING is what makes this call
+// The ON CONFLICT (block_hash, log_index) clause is what makes this call
 // safe to retry: block_hash+log_index uniquely identifies a single log on
-// a single (possibly since-orphaned) block, so re-delivering the same log
-// (e.g. the ingestor re-fetches a block during gap backfill after a
-// reconnect) inserts nothing the second time instead of erroring or
-// duplicating the row.
+// a single block, so re-delivering the same log (e.g. the ingestor
+// re-fetches a block during gap backfill after a reconnect) never errors
+// and never duplicates the row.
 //
-// It returns how many rows were actually inserted — 1 for a new log, 0 for
-// one already stored. Callers need that distinction to keep commit_log
-// honest: commit_log rows are permanent, so recording an 'append' version
-// for a retry that inserted nothing would leave the ledger's history
-// claiming a write that never happened.
+// When the stored row is orphaned, the conflict does one thing more: it
+// puts the row back to 'canonical'. Being re-delivered means the block
+// named by block_hash is being ingested as part of the canonical chain
+// again — and because a block hash belongs to exactly one block on exactly
+// one fork, that is proof rather than inference. Chains do sometimes
+// return to a fork they abandoned, and without this the winning chain's
+// own data stays labelled as the loser's forever, with no later pass able
+// to notice: the ledger would report a height whose blocks row says
+// canonical and whose swap rows say orphaned. The values inserted here are
+// still never rewritten — status is the mutable "which fork won" label,
+// and this is orphaning's exact inverse.
+//
+// It returns how many rows actually changed — 1 for a new log or a
+// restored one, 0 for a re-delivery that changed nothing. Callers need
+// that distinction to keep commit_log honest: commit_log rows are
+// permanent, so recording an 'append' version for a retry that wrote
+// nothing would leave the ledger's history claiming a write that never
+// happened.
 func AppendSwapEvent(ctx context.Context, tx *sql.Tx, e *SwapEvent) (int, error) {
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO swap_events
@@ -97,7 +109,9 @@ func AppendSwapEvent(ctx context.Context, tx *sql.Tx, e *SwapEvent) (int, error)
 		   pool_address, sender, amount0, amount1, sqrt_price_x96, tick, liquidity,
 		   block_timestamp)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::numeric, $9::numeric, $10::numeric, $11, $12::numeric, $13)
-		ON CONFLICT (block_hash, log_index) DO NOTHING
+		ON CONFLICT (block_hash, log_index) DO UPDATE
+		  SET status = 'canonical'
+		  WHERE swap_events.status = 'orphaned'
 	`, e.BlockNumber, e.BlockHash, e.ParentHash, e.LogIndex, e.TxHash, e.Pool, e.Sender,
 		e.Amount0, e.Amount1, e.SqrtPX96, e.Tick, e.Liquidity, e.BlockTimestamp)
 	if err != nil {

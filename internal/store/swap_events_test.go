@@ -92,8 +92,72 @@ func TestAppendSwapEvent_DoesNotDependOnBlocksRow(t *testing.T) {
 	assert.WithinDuration(t, ev.BlockTimestamp, ts, time.Second)
 }
 
+// TestAppendSwapEvent_ReAdoptedBlockIsRestoredToCanonical proves a chain
+// that returns to a fork it abandoned gets its data back.
+//
+// Orphaning is not permanent by nature — it records which fork lost, and
+// forks that lost can win again. When they do, the losing fork's rows are
+// re-delivered under the very same block_hash, and a block hash names
+// exactly one block on exactly one fork, so this is proof and not a guess.
+// Without the restore, the chain that won would keep its own trades
+// labelled as the loser's, at a height whose blocks row says canonical and
+// whose swap rows say orphaned — a disagreement nothing later could
+// detect, let alone repair.
+//
+// The returned count has to tell the truth about it either way: 1 when a
+// row was actually restored (that write deserves its commit_log version),
+// 0 for an ordinary re-delivery that changed nothing.
+func TestAppendSwapEvent_ReAdoptedBlockIsRestoredToCanonical(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedChain(t, s, 1, 3)
+
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := s.MarkOrphaned(ctx, tx, 2, 3)
+		return err
+	}))
+	require.Equal(t, "orphaned", swapStatus(t, s, newTestBlock(3).Hash))
+
+	// The same block, re-ingested because its fork became canonical again.
+	var affected int
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		affected, err = AppendSwapEvent(ctx, tx, newTestSwapEvent(3, 0))
+		return err
+	}))
+	assert.Equal(t, 1, affected, "restoring a row is a real write and must be counted as one")
+	assert.Equal(t, "canonical", swapStatus(t, s, newTestBlock(3).Hash))
+
+	// Height 2 was never re-delivered, so it stays orphaned: the restore is
+	// driven by the block hash arriving again, not by anything broader.
+	assert.Equal(t, "orphaned", swapStatus(t, s, newTestBlock(2).Hash))
+
+	// And a second delivery of the now-canonical row changes nothing.
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		affected, err = AppendSwapEvent(ctx, tx, newTestSwapEvent(3, 0))
+		return err
+	}))
+	assert.Equal(t, 0, affected)
+
+	var rows int
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		"SELECT count(*) FROM swap_events WHERE block_number = 3").Scan(&rows))
+	assert.Equal(t, 1, rows, "no duplicate row was ever created")
+}
+
+// swapStatus reads the status of the one swap row belonging to a block
+// hash.
+func swapStatus(t *testing.T, s *Store, blockHash string) string {
+	t.Helper()
+	var st string
+	require.NoError(t, s.DB.QueryRowContext(context.Background(),
+		"SELECT status FROM swap_events WHERE block_hash = $1", blockHash).Scan(&st))
+	return st
+}
+
 // TestAppendSwapEvent_DuplicateIsNoOp proves the UNIQUE (block_hash,
-// log_index) constraint plus ON CONFLICT DO NOTHING makes AppendSwapEvent
+// log_index) constraint plus ON CONFLICT makes AppendSwapEvent
 // safe to call twice for the same log — this is what protects the
 // ingestor against inserting duplicate rows if it re-delivers a log it
 // already processed (e.g. after a reconnect-triggered gap backfill

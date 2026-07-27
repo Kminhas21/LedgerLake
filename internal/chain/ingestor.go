@@ -40,7 +40,7 @@ type ReorgEvent struct {
 // EventSink receives the events the ingestor produces as it follows the
 // chain. It is an interface — not a direct dependency on *store.Store —
 // so the ingestor never has to know about Postgres, transactions, or SQL:
-// it just calls OnBlock/OnLog/OnReorg and lets whatever is on the other
+// it just calls OnBlock/OnReorg and lets whatever is on the other
 // side (Pipeline in production, a fake in tests) decide what to do with
 // them. That keeps the ingestor testable without a database and keeps "how
 // do we write to the store" out of the "how do we follow the chain" logic.

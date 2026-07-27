@@ -243,6 +243,18 @@ func forkBlock(n uint64, parentHash string) *Block {
 	}
 }
 
+// altForkBlock builds a block on a *second* competing fork at height n,
+// hashed 0xh<n>c so it can never be confused with the 0xh<n>b fork or with
+// the original chain's 0xh<n>.
+func altForkBlock(n uint64, parentHash string) *Block {
+	return &Block{
+		Number:     n,
+		Hash:       canonicalHash(n) + "c",
+		ParentHash: parentHash,
+		Timestamp:  time.Unix(1700000900+int64(n), 0).UTC(),
+	}
+}
+
 // swapLogFor builds a decodable Swap log belonging to block b, with
 // per-block amounts so orphaned and re-ingested rows stay distinguishable.
 func swapLogFor(b *Block, logIndex uint) Log {
@@ -275,6 +287,50 @@ func countRows(t *testing.T, s *store.Store, q string, args ...any) int {
 	var n int
 	require.NoError(t, s.DB.QueryRowContext(context.Background(), q, args...).Scan(&n))
 	return n
+}
+
+// nonLinkingPairs counts adjacent heights in blocks whose hashes do not
+// chain: a row at N+1 whose parent_hash is not the hash of the row at N.
+//
+// This is the property "no gaps in block_number" does *not* give you, and
+// the distinction is the whole of Critical 1. A stale row left behind at
+// some height by AppendBlock's ON CONFLICT DO NOTHING keeps the height
+// occupied, so every contiguity check passes while the recorded chain is
+// spliced together out of two different forks.
+func nonLinkingPairs(t *testing.T, s *store.Store) int {
+	t.Helper()
+	return countRows(t, s, `
+		SELECT count(*) FROM blocks b
+		JOIN blocks p ON p.block_number = b.block_number - 1
+		WHERE b.parent_hash <> p.block_hash`)
+}
+
+// blockHashAt returns the hash recorded at a height, or "" if that height
+// has no row.
+func blockHashAt(t *testing.T, s *store.Store, n uint64) string {
+	t.Helper()
+	var h string
+	err := s.DB.QueryRowContext(context.Background(),
+		"SELECT block_hash FROM blocks WHERE block_number = $1", n).Scan(&h)
+	if err != nil {
+		return ""
+	}
+	return h
+}
+
+// swapStatusFor returns the status of the swap row belonging to one
+// specific block hash, or "" when no such row exists. Keying on the hash
+// rather than the height is what lets these tests tell two forks' rows at
+// the same height apart.
+func swapStatusFor(t *testing.T, s *store.Store, blockHash string) string {
+	t.Helper()
+	var st string
+	err := s.DB.QueryRowContext(context.Background(),
+		"SELECT status FROM swap_events WHERE block_hash = $1", blockHash).Scan(&st)
+	if err != nil {
+		return ""
+	}
+	return st
 }
 
 // TestPipeline_HandlesReorg is the task's headline scenario: five
@@ -546,6 +602,13 @@ func TestPipeline_BlockAndSwapsAreAtomic(t *testing.T) {
 	err := p.OnBlock(ctx, b, []Log{swapLogFor(b, 0), bad})
 	require.Error(t, err)
 
+	// The same failure with a reorg in flight halts the pipeline (see
+	// TestPipeline_DecodeFailureDuringAReorgHalts). With no reorg in flight
+	// it must not: nothing has been consumed that a redelivery cannot
+	// re-derive, so this is a retryable stall, and halting on it would stop
+	// the indexer over one bad log.
+	assert.NoError(t, p.Halted())
+
 	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM blocks"),
 		"the height must not be recorded as ingested when its swaps did not land")
 	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM swap_events"))
@@ -658,6 +721,22 @@ func TestPipeline_ResumePointIsNotTheMaximumHeight(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint64(3), n, "resume must land below the hole, not at the maximum height")
 	assert.Equal(t, canonicalHash(3), hash)
+
+	// Reporting the resume point is only half the job: Resume must also make
+	// its own answer true. Everything above the hole is unverifiable — by
+	// definition it links to nothing below — so it is discarded, and the
+	// discard is versioned like any other rollback.
+	assert.Equal(t, 3, countRows(t, s, "SELECT count(*) FROM blocks"),
+		"the fork's tip above the hole must be cleared, not left for ON CONFLICT to preserve")
+	assert.Equal(t, "orphaned", swapStatusFor(t, s, fork5.Hash))
+	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"))
+
+	var start, end int
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		`SELECT block_range_start, block_range_end FROM commit_log
+		  WHERE operation = 'rollback' ORDER BY version_id DESC LIMIT 1`).Scan(&start, &end))
+	assert.Equal(t, 4, start, "the discarded range begins just above the resume point")
+	assert.Equal(t, 5, end)
 }
 
 // TestPipeline_ResumeOnEmptyStore proves a first-ever start is a normal
@@ -835,7 +914,9 @@ func TestCrashRecovery_AfterReorgCommit_ConvergesWithNoHole(t *testing.T) {
 	require.NoError(t, second.Ingestor.processBlock(ctx, fork6))
 	require.NoError(t, second.Pipeline.Halted())
 
-	assertConvergedFork(t, ctx, s, fork4, fork5, fork6)
+	// Two rollbacks: the reorg itself, and the restart discarding the tip it
+	// had written above the hole.
+	assertConvergedFork(t, ctx, s, 2, fork4, fork5, fork6)
 }
 
 // TestCrashRecovery_BeforeReorgCommit_StillDetectsTheReorg kills the
@@ -876,7 +957,9 @@ func TestCrashRecovery_BeforeReorgCommit_StillDetectsTheReorg(t *testing.T) {
 	require.NoError(t, second.Ingestor.processBlock(ctx, fork6))
 	require.NoError(t, second.Pipeline.Halted())
 
-	assertConvergedFork(t, ctx, s, fork4, fork5, fork6)
+	// The restart found no hole, so it discarded nothing: one reorg, one
+	// rollback version.
+	assertConvergedFork(t, ctx, s, 1, fork4, fork5, fork6)
 }
 
 // TestCrashRecovery_InterruptedBackfill_LeavesNoPermanentHole crashes in
@@ -923,15 +1006,210 @@ func TestCrashRecovery_InterruptedBackfill_LeavesNoPermanentHole(t *testing.T) {
 	second.Ingestor.SeedCursor(resumeAt)
 
 	require.NoError(t, second.Ingestor.processBlock(ctx, fork6))
-	assertConvergedFork(t, ctx, s, fork4, fork5, fork6)
+	assertConvergedFork(t, ctx, s, 2, fork4, fork5, fork6)
+}
+
+// TestCrashRecovery_ReorgThenCrashThenTheOriginalChainWins is the reviewer's
+// first probe for Critical 1, and it needs no misbehaving node: every block
+// it serves is real, correctly linked, and served by height only after that
+// height is genuinely canonical.
+//
+// The sequence is reorg → crash → reorg back. A committed rollback leaves
+// history as 1,2,3,_,5b: a hole at 4 and the fork's block above it.
+// ResumePoint answers 3, which *declares* everything above 3 un-ingested —
+// but nothing makes that true. So when the original chain wins and is
+// re-ingested, height 5's re-append hits AppendBlock's
+// ON CONFLICT (block_number) DO NOTHING and the abandoned fork's row
+// survives forever, wedged between two blocks of the chain that beat it.
+// Nothing else ever writes blocks, so no later pass can dislodge it.
+//
+// The damage is invisible to every check the codebase had: there is no gap
+// in block_number, no reorg is detected, no rollback is recorded and the
+// pipeline does not halt. Only asking whether adjacent rows actually *link*
+// reveals it — hence nonLinkingPairs.
+func TestCrashRecovery_ReorgThenCrashThenTheOriginalChainWins(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+	client := newFakeRPCClient()
+
+	first := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, first, client, 5)
+
+	// A fork rooted at 3 replaces heights 4 and 5, and its tip commits.
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fetcher.add(fork4)
+	client.addBlock(fork5)
+	client.setLogs(5, swapLogFor(fork5, 0))
+	require.NoError(t, first.Ingestor.processBlock(ctx, fork5))
+
+	require.Equal(t, "", blockHashAt(t, s, 4), "the rollback left a hole at height 4")
+	require.Equal(t, fork5.Hash, blockHashAt(t, s, 5), "and the fork's tip above it")
+
+	// --- crash. The fork loses; the node serves the original chain again
+	// and extends it to height 6.
+	for n := uint64(4); n <= 6; n++ {
+		b := pipelineBlock(n)
+		client.addBlock(b)
+		client.setLogs(n, swapLogFor(b, 0))
+		fetcher.add(b)
+	}
+
+	second := newIndexerOn(t, s, client, fetcher)
+	resumeAt, _, err := second.Pipeline.Resume(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), resumeAt)
+	second.Ingestor.SeedCursor(resumeAt)
+
+	require.NoError(t, second.Ingestor.processBlock(ctx, pipelineBlock(6)))
+	require.NoError(t, second.Pipeline.Halted())
+
+	// Recorded history must be one chain, not two spliced together.
+	assert.Equal(t, 0, nonLinkingPairs(t, s),
+		"every recorded block must be the parent of the one above it")
+	assert.Equal(t, canonicalHash(4), blockHashAt(t, s, 4))
+	assert.Equal(t, canonicalHash(5), blockHashAt(t, s, 5),
+		"the abandoned fork's row must have been cleared, not left for ON CONFLICT to preserve")
+	assert.Equal(t, canonicalHash(6), blockHashAt(t, s, 6))
+
+	// And the swap rows must agree with it: the chain that won is canonical,
+	// the chain that lost is orphaned, one canonical row per height.
+	assert.Equal(t, "canonical", swapStatusFor(t, s, canonicalHash(4)))
+	assert.Equal(t, "canonical", swapStatusFor(t, s, canonicalHash(5)))
+	assert.Equal(t, "orphaned", swapStatusFor(t, s, fork5.Hash))
+	assert.Equal(t, 6, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'canonical'"))
+	assert.Equal(t, 6, countRows(t, s,
+		"SELECT count(DISTINCT block_number) FROM swap_events WHERE status = 'canonical'"),
+		"no height may hold two canonical rows from two different forks")
+
+	// Two chain revisions were rolled back — the fork replacing 4,5, and the
+	// recovery discarding what that fork left above the hole — so two
+	// rollback rows. Never fewer: a rollback that happens with no row to
+	// describe it is a write the ledger's history cannot account for.
+	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"))
+}
+
+// TestCrashRecovery_ReorgThenCrashThenADifferentFork is the reviewer's
+// second probe for Critical 1: the same reorg → crash, but a *third* chain
+// wins instead of the original one.
+//
+// It is the sharper version of the first probe, because the surviving stale
+// row is then a block on neither of the chains that exist — and because two
+// separate reorgs end up sharing a single commit_log rollback row, which
+// breaks the "exactly one rollback row per reorg" rule outright.
+func TestCrashRecovery_ReorgThenCrashThenADifferentFork(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+	client := newFakeRPCClient()
+
+	first := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, first, client, 5)
+
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fetcher.add(fork4)
+	client.addBlock(fork5)
+	client.setLogs(5, swapLogFor(fork5, 0))
+	require.NoError(t, first.Ingestor.processBlock(ctx, fork5))
+	require.Equal(t, fork5.Hash, blockHashAt(t, s, 5))
+
+	// --- crash. A second fork, also rooted at 3, wins instead.
+	alt4 := altForkBlock(4, canonicalHash(3))
+	alt5 := altForkBlock(5, alt4.Hash)
+	alt6 := altForkBlock(6, alt5.Hash)
+	serveFork(client, fetcher, alt4, alt5, alt6)
+
+	second := newIndexerOn(t, s, client, fetcher)
+	resumeAt, _, err := second.Pipeline.Resume(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), resumeAt)
+	second.Ingestor.SeedCursor(resumeAt)
+
+	require.NoError(t, second.Ingestor.processBlock(ctx, alt6))
+	require.NoError(t, second.Pipeline.Halted())
+
+	assert.Equal(t, 0, nonLinkingPairs(t, s))
+	assert.Equal(t, alt4.Hash, blockHashAt(t, s, 4))
+	assert.Equal(t, alt5.Hash, blockHashAt(t, s, 5),
+		"height 5 must not keep a block belonging to neither surviving chain")
+	assert.Equal(t, alt6.Hash, blockHashAt(t, s, 6))
+
+	assert.Equal(t, "orphaned", swapStatusFor(t, s, canonicalHash(4)))
+	assert.Equal(t, "orphaned", swapStatusFor(t, s, canonicalHash(5)))
+	assert.Equal(t, "orphaned", swapStatusFor(t, s, fork5.Hash))
+	assert.Equal(t, "canonical", swapStatusFor(t, s, alt5.Hash))
+	assert.Equal(t, 1, countRows(t, s,
+		"SELECT count(*) FROM swap_events WHERE block_number = 5 AND status = 'canonical'"),
+		"two forks' rows at one height must not both be canonical")
+
+	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
+		"two reorgs must not share one rollback row")
+}
+
+// TestPipeline_DecodeFailureDuringAReorgHalts is the reviewer's probe for
+// Critical 2. Decoding moved ahead of the transaction so a block is never
+// half-written — correct in itself, but it opened a window between
+// CheckAncestor *consuming* the once-only ReorgEvent (ring pruned, block
+// recorded) and the transaction that would persist it. A decode error
+// returning a plain error in that window discards the reorg permanently:
+// the detector will never produce it again, so the next head is appended
+// onto an index that still calls the abandoned fork canonical, with no
+// rollback, no halt and nothing left to notice.
+//
+// One malformed log is enough. The rule the fix applies is therefore not
+// about decoding: while a reorg is in flight, every exit that does not
+// persist it halts.
+func TestPipeline_DecodeFailureDuringAReorgHalts(t *testing.T) {
+	p, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+
+	for n := uint64(1); n <= 5; n++ {
+		require.NoError(t, feed(t, p, pipelineBlock(n)))
+	}
+
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fork6 := forkBlock(6, fork5.Hash)
+	fetcher.add(fork4)
+
+	var halted []error
+	p.OnHalt(func(err error) { halted = append(halted, err) })
+
+	// The reorg head carries one Swap log with a truncated payload.
+	bad := swapLogFor(fork5, 0)
+	bad.Data = bad.Data[:96]
+
+	err := p.OnBlock(ctx, fork5, []Log{bad})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrPipelineHalted,
+		"a reorg that cannot be persisted is not something the next head can fix")
+	require.Error(t, p.Halted())
+	require.Len(t, halted, 1, "the operator hook must fire")
+
+	// The next head arrives perfectly well-formed. It must be refused, not
+	// indexed on top of a reorg that was silently thrown away.
+	assert.ErrorIs(t, p.OnBlock(ctx, fork6, []Log{swapLogFor(fork6, 0)}), ErrPipelineHalted)
+
+	assert.Equal(t, 5, countRows(t, s, "SELECT count(*) FROM blocks"))
+	assert.Equal(t, "", blockHashAt(t, s, 6), "nothing may be written while halted")
+	assert.Equal(t, 0, nonLinkingPairs(t, s))
+	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"))
+	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'orphaned'"))
 }
 
 // assertConvergedFork checks the end state every crash-recovery test above
 // must reach: blocks 1..6 all present and contiguous, heights 4..6 holding
-// the new fork's blocks, one canonical swap per height, the two replaced
-// swaps kept as orphaned history, and exactly one rollback version for the
-// one reorg.
-func assertConvergedFork(t *testing.T, ctx context.Context, s *store.Store, fork4, fork5, fork6 *Block) {
+// the new fork's blocks, one canonical swap per height, and the two
+// replaced swaps kept as orphaned history.
+//
+// wantRollbacks is a parameter rather than a constant because recovery
+// itself performs a rollback. A restart that finds a hole discards
+// everything above it — the correct-but-unverifiable tip a committed
+// reorg wrote — and records that as its own version, so those runs show
+// two rollback rows for one reorg. A restart that finds no hole discards
+// nothing and shows one. Passing the number in per test is what keeps this
+// helper from quietly accepting either.
+func assertConvergedFork(t *testing.T, ctx context.Context, s *store.Store, wantRollbacks int, fork4, fork5, fork6 *Block) {
 	t.Helper()
 
 	assert.Equal(t, 6, countRows(t, s, "SELECT count(*) FROM blocks"), "no permanent hole in blocks")
@@ -952,6 +1230,6 @@ func assertConvergedFork(t *testing.T, ctx context.Context, s *store.Store, fork
 
 	assert.Equal(t, 6, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'canonical'"))
 	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'orphaned'"))
-	assert.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
-		"one reorg, one rollback version")
+	assert.Equal(t, wantRollbacks, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
+		"every rollback that happened must have exactly one version row describing it")
 }

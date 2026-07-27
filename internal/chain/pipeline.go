@@ -172,12 +172,16 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 		}
 	}
 
+	// From here until the transaction commits, a non-nil ev is a fact that
+	// exists nowhere but this stack frame — see failWithReorgInFlight. Every
+	// exit in this window goes through it.
+
 	// Decoding happens before the transaction opens so a malformed payload
 	// fails without holding a transaction, and so a block is never
 	// half-written because its fifth log turned out to be undecodable.
 	events, err := decodeSwapLogs(b, logs)
 	if err != nil {
-		return fmt.Errorf("chain: pipeline: block %d: %w", b.Number, err)
+		return p.failWithReorgInFlight(ev, fmt.Errorf("chain: pipeline: block %d: %w", b.Number, err))
 	}
 
 	// One transaction. The orphaning and the commit_log row that versions
@@ -235,17 +239,42 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 		return err
 	})
 	if txErr != nil {
-		if ev != nil {
-			return p.halt(fmt.Errorf(
-				"reorg at block %d could not be persisted and cannot be replayed: %w", b.Number, txErr))
-		}
-		return fmt.Errorf("chain: pipeline: append block %d: %w", b.Number, txErr)
+		return p.failWithReorgInFlight(ev, fmt.Errorf("chain: pipeline: append block %d: %w", b.Number, txErr))
 	}
 
+	// Committed. From here the reorg is durable, so an error is once again
+	// just an error.
 	if ev != nil {
 		return p.OnReorg(ctx, *ev)
 	}
 	return nil
+}
+
+// failWithReorgInFlight is the single exit for every failure that happens
+// after CheckAncestor has handed back a ReorgEvent and before that event is
+// durably recorded.
+//
+// A ReorgEvent is once-only. Producing one already recorded the new block
+// in the detector's ring and dropped the abandoned fork's entries from it,
+// so redelivering the same head returns (nil, nil) — see the CONTRACT FOR
+// THE CALLER comment in reorg.go. Any early return in this window
+// therefore does not fail the block, it *destroys the reorg*: the next
+// head appends the new fork onto an index that still calls the old fork
+// canonical, no rollback is ever written, and nothing downstream can tell.
+//
+// So the rule is uniform and deliberately not per-error-kind. It does not
+// matter whether the cause was a decode failure, a write failure or
+// anything a later change adds between those two points: while a reorg is
+// in flight, an exit that does not persist it halts. With no reorg in
+// flight the identical failure is an ordinary retryable error, because the
+// block can simply be redelivered and re-derived.
+func (p *Pipeline) failWithReorgInFlight(ev *ReorgEvent, cause error) error {
+	if ev == nil {
+		return cause
+	}
+	return p.halt(fmt.Errorf(
+		"reorg at block %d (common ancestor %d, depth %d) could not be persisted and cannot be replayed: %w",
+		ev.NewTip, ev.CommonAncestor, ev.Depth, cause))
 }
 
 // decodeSwapLogs decodes every Swap log in a block, skipping logs that
@@ -300,17 +329,43 @@ func (p *Pipeline) OnReorg(ctx context.Context, ev ReorgEvent) error {
 // leaves 1,2,3,_,5', where resuming from 5 would step over height 4
 // forever.
 //
-// The ring is reseeded with a full lookback window of real blocks rather
-// than a single row. One entry lets the ancestor walk compare exactly one
-// height and then leaves it with nothing to read a step further down, so
-// any reorg deeper than one block would fail with "nothing recorded" and
-// halt — and since a halt is a common reason to be restarting, that would
-// wedge on the same head every time. blocks already stores parent_hash,
-// so this is one query and no network call.
+// # Recovery restores the invariant, it does not assume it
+//
+// Naming a resume point only *declares* that everything above it is
+// un-ingested. Resume then has to make that true, which is why it discards
+// whatever is recorded above: orphaning those swap rows, deleting those
+// blocks rows, and recording the whole thing as one rollback version — all
+// in the same transaction that reads the resume point.
+//
+// Skipping that step is not a tidiness question, it silently corrupts the
+// index on the ordinary sequence reorg → crash → reorg, with a
+// well-behaved node. History reads 1,2,3,_,5b; re-ingestion refills height
+// 4, then re-appends height 5, where AppendBlock's
+// ON CONFLICT (block_number) DO NOTHING preserves the abandoned fork's row
+// instead of replacing it. Nothing else ever writes blocks, so 5b stays
+// wedged between two blocks of the chain that beat it — forever, and
+// invisibly: block_number has no gap, no reorg is detected, and the swap
+// rows at that height end up canonical on two different forks at once.
+// Contiguity was being checked and never restored.
+//
+// Discarding a *correct* row above the hole (the new tip a rollback just
+// wrote) is deliberate over-reach. Nothing above the first hole can be
+// verified — by definition it does not link to anything below — and
+// re-ingesting a height costs one round trip, while trusting one wrongly
+// costs an index nobody can audit.
+//
+// The ring is then reseeded with a full lookback window of real blocks
+// rather than a single row. One entry lets the ancestor walk compare
+// exactly one height and then leaves it with nothing to read a step
+// further down, so any reorg deeper than one block would fail with
+// "nothing recorded" and halt — and since a halt is a common reason to be
+// restarting, that would wedge on the same head every time. blocks already
+// stores parent_hash, so this is one query and no network call.
 func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
 	var number uint64
 	var hash string
 	var window []store.Block
+	discardedFrom, discardedTo, discardedRows := uint64(0), uint64(0), 0
 
 	err := p.store.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -318,6 +373,28 @@ func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
 		if err != nil || hash == "" {
 			return err
 		}
+
+		top, any, err := p.store.HighestRecordedHeight(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if any && top > number {
+			// MarkOrphaned does both halves: it relabels the swap rows and
+			// deletes the blocks rows, and it refuses the whole range if a
+			// finalized row is in it — which for this range would mean a
+			// hole in history *below* finalized data, an anomaly no
+			// recovery should paper over.
+			discardedFrom, discardedTo = number+1, top
+			discardedRows, err = p.store.MarkOrphaned(ctx, tx, discardedFrom, discardedTo)
+			if err != nil {
+				return err
+			}
+			if _, err := store.RecordCommit(ctx, tx, "swap_events", "rollback",
+				&discardedFrom, &discardedTo, discardedRows, nil); err != nil {
+				return err
+			}
+		}
+
 		// maxLookback+1 entries so a fork whose common ancestor sits
 		// exactly a full window below the tip is still resolvable — the
 		// same span RecordBlock retains.
@@ -330,6 +407,10 @@ func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
 	if hash == "" {
 		p.logger.Info("no recorded chain history; starting from the first head seen")
 		return 0, "", nil
+	}
+	if discardedTo > 0 {
+		p.logger.Warn("discarded unverifiable history above the resume point",
+			"from", discardedFrom, "to", discardedTo, "orphaned_rows", discardedRows)
 	}
 
 	for i := range window {
