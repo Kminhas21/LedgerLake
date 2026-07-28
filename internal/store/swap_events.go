@@ -147,10 +147,24 @@ func AppendSwapEvent(ctx context.Context, tx *sql.Tx, e *SwapEvent) (inserted, r
 }
 
 // RecordCommit appends one row to commit_log describing a write operation
-// (an append, rollback, or schema_change) and returns its new version_id.
-// commit_log is LedgerLake's version history: rows are never modified
-// after insert, so replaying them in version_id order reconstructs the
-// exact sequence of writes made to a table over time.
+// and returns its new version_id. commit_log is LedgerLake's version
+// history: rows are never modified after insert, so replaying them in
+// version_id order reconstructs the exact sequence of writes made to a
+// table over time.
+//
+// operation is one of:
+//
+//   - 'append'   — n rows stored that did not exist before
+//   - 'rollback' — n rows taken out of canonical by a reorg, or by recovery
+//     discarding what sat above the resume point
+//   - 'restore'  — n rows that were already stored, put back to canonical
+//     because the fork they belong to won again. Distinct from 'append'
+//     because a replay that counted them as new would double-count rows the
+//     ledger already held (migration 003).
+//   - 'schema_change'
+//
+// The set is enforced by a CHECK constraint on the column, so a value
+// outside it fails the whole transaction rather than being recorded.
 func RecordCommit(ctx context.Context, tx *sql.Tx, table, operation string,
 	blockRangeStart, blockRangeEnd *uint64, affectedRows int, parentVersionID *int64) (int64, error) {
 	var id int64

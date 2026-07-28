@@ -434,6 +434,120 @@ func TestIngestor_RewindSurvivesAFailedBackfill(t *testing.T) {
 		"the rewind must survive the failed attempt; height 4 must not be skipped")
 }
 
+// TestIngestor_RewindSurvivesAFailedHeadDispatch covers the backfill-free
+// path into the same loss.
+//
+// When the head is exactly one past the cursor there is no gap, so the
+// backfill loop never runs and the head dispatch is the only work in the
+// call. It can still fail — and the rewind was taken at the top of
+// processBlock, so without restoring it there too the request is gone: the
+// next head resumes from the cursor and every height the rewind asked for
+// is never re-fetched. Same silent-loss class as a reorg discarding its own
+// rewind, reached without a backfill being involved at all.
+func TestIngestor_RewindSurvivesAFailedHeadDispatch(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &fakeSink{}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+
+	for n := uint64(1); n <= 10; n++ {
+		client.addBlock(&Block{Number: n, Hash: fmt.Sprintf("0xb%d", n), ParentHash: fmt.Sprintf("0xb%d", n-1)})
+	}
+	ing.SeedCursor(9)
+	ing.RewindTo(3)
+
+	// Head 4: from is 3, so 4 is not more than one past it and no backfill
+	// runs. The dispatch is the whole call, and it fails.
+	sink.onBlockErr = errors.New("connection reset by peer")
+	require.Error(t, ing.processBlock(context.Background(),
+		&Block{Number: 4, Hash: "0xb4", ParentHash: "0xb3"}))
+
+	blocks, _, _ := sink.snapshot()
+	require.Empty(t, blocks, "nothing landed, so nothing may be treated as ingested")
+
+	// The next head must still honour the rewind rather than resuming from
+	// the cursor and stepping over heights 4 through 9.
+	sink.onBlockErr = nil
+	require.NoError(t, ing.processBlock(context.Background(),
+		&Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9"}))
+
+	blocks, _, _ = sink.snapshot()
+	var got []uint64
+	for _, b := range blocks {
+		got = append(got, b.Number)
+	}
+	assert.Equal(t, []uint64{4, 5, 6, 7, 8, 9, 10}, got,
+		"a rewind taken by a call that then failed must be put back, whether or not it backfilled")
+}
+
+// rewindingSink asks the ingestor to rewind while a dispatch is in flight,
+// which is what the real Pipeline does: it resolves a reorg inside OnBlock
+// and the WatchReorgs hook calls RewindTo before that call returns.
+type rewindingSink struct {
+	*fakeSink
+	ing *Ingestor
+	// rewindAt is the height whose dispatch triggers RewindTo(rewindTo).
+	rewindAt uint64
+	rewindTo uint64
+}
+
+func (s *rewindingSink) OnBlock(ctx context.Context, b *Block, logs []Log) error {
+	if err := s.fakeSink.OnBlock(ctx, b, logs); err != nil {
+		return err
+	}
+	if b.Number == s.rewindAt {
+		s.ing.RewindTo(s.rewindTo)
+	}
+	return nil
+}
+
+// TestIngestor_RestoringARewindKeepsTheDeeperTarget pins why the restore
+// goes back through RewindTo instead of assigning the fields.
+//
+// Both things can happen in one call: the backfill takes a pending rewind,
+// one of its dispatches resolves a reorg and asks for a deeper one, and
+// then a later height fails. Putting the taken request back by assignment
+// would overwrite the deeper target with the shallower one that was already
+// being served — and the heights between them would never be re-fetched,
+// with nothing erroring again to say so. RewindTo keeps whichever reaches
+// further back, which is the only safe direction.
+func TestIngestor_RestoringARewindKeepsTheDeeperTarget(t *testing.T) {
+	client := newFakeRPCClient()
+	base := &fakeSink{}
+	ing := NewIngestor(client, nil, "0xpool", testLogger())
+	// The sink needs the ingestor to call back into, so it is wired after
+	// construction — exactly how WatchReorgs -> RewindTo is wired in
+	// NewIndexer.
+	sink := &rewindingSink{fakeSink: base, ing: ing, rewindAt: 8, rewindTo: 2}
+	ing.sink = sink
+
+	for n := uint64(1); n <= 13; n++ {
+		client.addBlock(&Block{Number: n, Hash: fmt.Sprintf("0xb%d", n), ParentHash: fmt.Sprintf("0xb%d", n-1)})
+	}
+	ing.SeedCursor(10)
+	ing.RewindTo(7)
+
+	// Head 12 backfills from 8. Height 8's dispatch asks to rewind to 2;
+	// height 9 is then unavailable, so the call fails partway.
+	client.removeBlock(9)
+	require.Error(t, ing.processBlock(context.Background(),
+		&Block{Number: 12, Hash: "0xb12", ParentHash: "0xb11"}))
+
+	// The node catches up. The next head must honour the deeper target.
+	client.addBlock(&Block{Number: 9, Hash: "0xb9", ParentHash: "0xb8"})
+	require.NoError(t, ing.processBlock(context.Background(),
+		&Block{Number: 13, Hash: "0xb13", ParentHash: "0xb12"}))
+
+	blocks, _, _ := base.snapshot()
+	var got []uint64
+	for _, b := range blocks {
+		got = append(got, b.Number)
+	}
+	require.NotEmpty(t, got)
+	assert.Equal(t, uint64(8), got[0], "the first call backfilled from the original target")
+	assert.Equal(t, []uint64{8, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, got,
+		"the restore must not overwrite the deeper rewind requested mid-backfill")
+}
+
 // TestIngestor_DispatchFailure_DoesNotAdvanceTheCursor proves a height
 // whose data did not land is not recorded as ingested. The cursor is what
 // tells the next head whether a height still needs work, so advancing it

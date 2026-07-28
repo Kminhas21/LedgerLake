@@ -4,6 +4,10 @@
 // All configuration comes from environment variables — there is no config
 // file — so the same binary runs unchanged in every environment:
 //
+// The database must have every migration in migrations/ applied before the
+// indexer will start; see the README. It checks at startup rather than
+// discovering it mid-reorg.
+//
 //	DATABASE_URL   Postgres DSN (required)
 //	BASE_WS_URL    Base mainnet WebSocket RPC endpoint (required)
 //	BASE_HTTP_URL  Base mainnet HTTP RPC endpoint (required)
@@ -70,6 +74,15 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	defer s.Close()
+
+	// Refuse to start against a schema this build will crash on later. A
+	// database missing a migration runs perfectly until the first reorg that
+	// needs the newer schema, and by then the failure surfaces as a halted
+	// pipeline complaining about a reorg it could not persist — which names
+	// everything except the migration that was never run.
+	if err := store.VerifySchema(ctx, s.DB); err != nil {
+		return err
+	}
 
 	client, err := chain.New(ctx, wsURL, httpURL)
 	if err != nil {
