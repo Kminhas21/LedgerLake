@@ -144,6 +144,17 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 		return err
 	}
 
+	// Before anything is consumed or written: does recorded history already
+	// say a different block sits at this height? A block obtained by number
+	// is not proof of canonicity, and accepting a stale one here would both
+	// splice two forks into the blocks table and — since AppendSwapEvent
+	// restores an orphaned row on re-delivery — serve a losing fork's trade
+	// as canonical again. This check records nothing, so a rejection is
+	// retryable: the next head asks the node again.
+	if err := p.detector.CheckDescendant(b); err != nil {
+		return fmt.Errorf("chain: pipeline: block %d: %w", b.Number, err)
+	}
+
 	ev, err := p.detector.CheckAncestor(ctx, b)
 	if err != nil {
 		switch {
@@ -219,18 +230,31 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 			return err
 		}
 
-		inserted := 0
+		inserted, restored := 0, 0
 		for _, e := range events {
-			n, err := store.AppendSwapEvent(ctx, tx, e)
+			ins, res, err := store.AppendSwapEvent(ctx, tx, e)
 			if err != nil {
 				return err
 			}
-			inserted += n
+			inserted += ins
+			restored += res
 		}
-		// No rows changed, no version. Either the block genuinely carried
-		// no swaps, or this is a re-delivery of a height already stored —
-		// and a commit_log row is permanent, so one claiming an append
-		// that inserted nothing would misdescribe the ledger forever.
+		if restored > 0 {
+			// A restore is a row this index already held, put back to
+			// canonical because the fork it belongs to won again. It is not
+			// an append, and versioning it as one would make anything
+			// replaying commit_log count the height's rows twice. It
+			// currently gets no version row of its own, because commit_log's
+			// CHECK constraint allows only append/rollback/schema_change and
+			// adding a value is a migration — see the report. Logged so the
+			// gap is visible rather than silent.
+			p.logger.Info("restored orphaned swap rows to canonical",
+				"block", b.Number, "hash", b.Hash, "rows", restored)
+		}
+		// No rows inserted, no append version. Either the block genuinely
+		// carried no swaps, or this is a re-delivery of a height already
+		// stored — and a commit_log row is permanent, so one claiming an
+		// append that inserted nothing would misdescribe the ledger forever.
 		if inserted == 0 {
 			return nil
 		}
@@ -374,7 +398,16 @@ func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
 			return err
 		}
 
-		top, any, err := p.store.HighestRecordedHeight(ctx, tx)
+		// "Live" is the load-bearing word, and it is what makes restarting
+		// twice differ from restarting once. A discard orphans swap rows
+		// rather than deleting them, so asking "is anything *recorded*
+		// above the resume point" would keep answering yes forever, and
+		// every restart would roll the same range back again and write
+		// another permanent commit_log row describing a rollback that did
+		// not happen. Asking "is anything up there still claiming to be
+		// current" is a question the discard actually answers, so the
+		// second call finds nothing to do.
+		top, any, err := p.store.HighestLiveHeight(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -402,6 +435,18 @@ func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
 		return err
 	})
 	if err != nil {
+		// A finalized row inside the range recovery must clear means
+		// history has a hole *below* data the chain has promised is
+		// permanent. Nothing can resolve that automatically: orphaning
+		// across it is forbidden, and skipping it would leave a silent gap.
+		// Every restart would otherwise fail here identically with only an
+		// exit code to show for it, so halt instead — that fires the
+		// operator hook, which is the one channel that reaches a human.
+		if errors.Is(err, store.ErrFinalizedInRange) {
+			return 0, "", p.halt(fmt.Errorf(
+				"recovery cannot clear the range above resume point %d because it contains finalized rows; "+
+					"history has a hole below finalized data and needs a human: %w", number, err))
+		}
 		return 0, "", fmt.Errorf("chain: pipeline: resume: %w", err)
 	}
 	if hash == "" {

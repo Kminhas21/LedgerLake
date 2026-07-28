@@ -22,10 +22,14 @@ import (
 //   - ErrFetchBlock is *fatal and probably transient*. Asking the chain
 //     for a block on the new fork failed, or the answer failed its
 //     provenance checks. Retrying may work; acting on it must not.
+//   - ErrStaleBlock is *fatal for this block and probably transient*. The
+//     arriving block contradicts what recorded history already asserts
+//     sits at its height. See CheckDescendant.
 var (
 	ErrChainGap         = errors.New("chain: reorg: gap in recorded history")
 	ErrNoCommonAncestor = errors.New("chain: reorg: no verified common ancestor")
 	ErrFetchBlock       = errors.New("chain: reorg: block fetch failed")
+	ErrStaleBlock       = errors.New("chain: reorg: block contradicts recorded history")
 )
 
 // defaultFetchTimeout bounds a single BlockByHash call during an ancestor
@@ -142,6 +146,55 @@ func (r *ReorgDetector) currentTip() (uint64, bool) {
 		}
 	}
 	return tip, found
+}
+
+// CheckDescendant reports whether recorded history already asserts that a
+// *different* block sits at b's height, by reading the parent link of the
+// block recorded one height above it.
+//
+// It exists because a block obtained by *number* carries no proof that it
+// is canonical. The ancestor walk is careful to fetch only by hash for
+// exactly this reason (see BlockFetcher), but the ingestor's gap backfill
+// necessarily asks for heights: `BlockByNumber(4)`. A peer that has not yet
+// applied a reorg answers that with the block it used to have there, and
+// nothing in the arriving block gives it away — its own parent link points
+// at a perfectly valid ancestor one height below, so CheckAncestor sees no
+// conflict at all.
+//
+// What does give it away is the block *above*. If the ring holds a block at
+// b.Number+1, that block's ParentHash names the one block that can sit at
+// b.Number on the chain the ring is tracking. A different hash arriving
+// there is not a reorg — a reorg is something the new chain's own tip
+// proves — it is an answer that contradicts what we already recorded, and
+// acting on it splices two forks into one apparent chain.
+//
+// Two deliberate limits:
+//
+//   - It says nothing when the ring already holds an entry *at* b.Number.
+//     That case is a same-height conflict, which CheckAncestor detects and
+//     resolves properly, and refusing it here would block legitimate reorg
+//     resolution.
+//   - It is a check, not a resolution. It records nothing, prunes nothing
+//     and consumes nothing, so the caller may safely retry: a lagging peer
+//     that catches up answers correctly next time. It cannot distinguish a
+//     stale answer from the chain genuinely reorging back onto a fork we
+//     abandoned, because a backfilled block carries no evidence either way
+//     — but rejecting is right in both cases, and a restart resolves the
+//     second one (Resume discards the contradicting row).
+func (r *ReorgDetector) CheckDescendant(b *Block) error {
+	if b == nil {
+		return nil
+	}
+	if _, ok := r.knownBlocks[b.Number]; ok {
+		return nil
+	}
+	child, ok := r.knownBlocks[b.Number+1]
+	if !ok || child.ParentHash == b.Hash {
+		return nil
+	}
+	return fmt.Errorf(
+		"%w: offered block %s at height %d, but the recorded block at height %d names %s as its parent",
+		ErrStaleBlock, b.Hash, b.Number, child.Number, child.ParentHash)
 }
 
 // CheckAncestor compares an incoming block b against the chain history

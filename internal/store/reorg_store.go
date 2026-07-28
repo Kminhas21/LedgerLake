@@ -7,6 +7,16 @@ import (
 	"fmt"
 )
 
+// ErrFinalizedInRange is returned by MarkOrphaned when the range it was
+// asked to orphan contains a finalized row, in either table. It is a
+// sentinel rather than a message because the two callers must react
+// differently and errors.Is is the only way to tell them apart without
+// matching on text: a live reorg reaching finalized data is already fatal
+// through the reorg path, whereas recovery hitting it means the range it
+// must clear cannot be cleared at all, and no retry or restart will change
+// that.
+var ErrFinalizedInRange = errors.New("store: range contains finalized rows")
+
 // MarkOrphaned handles the database side of a detected chain
 // reorganization: it relabels the swap_events rows that belonged to the
 // abandoned fork and removes the now-stale blocks rows covering the same
@@ -68,8 +78,8 @@ func (s *Store) MarkOrphaned(ctx context.Context, tx *sql.Tx, fromBlock, toBlock
 	}
 	if finalizedCount > 0 {
 		return 0, fmt.Errorf(
-			"store: mark orphaned: refusing to orphan range %d-%d: %d row(s) already finalized — a reorg should never reach a finalized block",
-			fromBlock, toBlock, finalizedCount,
+			"store: mark orphaned: refusing to orphan range %d-%d: %d row(s) already finalized — a reorg should never reach a finalized block: %w",
+			fromBlock, toBlock, finalizedCount, ErrFinalizedInRange,
 		)
 	}
 
@@ -116,8 +126,8 @@ func (s *Store) MarkOrphaned(ctx context.Context, tx *sql.Tx, fromBlock, toBlock
 	}
 	if finalizedAfter != finalizedCount {
 		return 0, fmt.Errorf(
-			"store: mark orphaned: aborting range %d-%d: %d row(s) became finalized while orphaning (was %d) — those rows were skipped, so this operation is only partially applied",
-			fromBlock, toBlock, finalizedAfter, finalizedCount,
+			"store: mark orphaned: aborting range %d-%d: %d row(s) became finalized while orphaning (was %d) — those rows were skipped, so this operation is only partially applied: %w",
+			fromBlock, toBlock, finalizedAfter, finalizedCount, ErrFinalizedInRange,
 		)
 	}
 
@@ -255,26 +265,41 @@ func (s *Store) RecentBlocks(ctx context.Context, tx *sql.Tx, upTo uint64, limit
 	return out, nil
 }
 
-// HighestRecordedHeight returns the highest height that appears in either
-// blocks or swap_events, and whether anything is recorded at all.
+// HighestLiveHeight returns the highest height at which recorded history
+// still asserts something current, and whether any such height exists.
 //
-// Recovery needs both tables, not just blocks. A committed reorg rollback
-// deletes the abandoned fork's blocks rows but only *relabels* its swap
-// rows, so a height can hold swap_events rows with no blocks row above the
-// resume point — exactly the state a crash right after a rollback leaves
-// behind. Asking blocks alone would under-report the range that still has
-// to be cleared.
-func (s *Store) HighestRecordedHeight(ctx context.Context, tx *sql.Tx) (uint64, bool, error) {
+// "Live" means a row that still makes a claim about the chain as it stands:
+// a blocks row (this height is ingested) or a swap_events row that has not
+// been orphaned (this trade is canonical). An orphaned swap row is settled
+// history — it records what the index used to believe and asserts nothing
+// about now — so it is deliberately not counted.
+//
+// Both tables matter, and so does that exclusion. A committed reorg
+// rollback deletes the abandoned fork's blocks rows but only *relabels* its
+// swap rows, so a height above the resume point can hold swap rows with no
+// blocks row: asking blocks alone would under-report the range recovery
+// still has to clear. Counting orphaned rows, on the other hand,
+// over-reports it forever — once a discard has run, those relabelled rows
+// are all that remains above the resume point, so a recovery that keyed off
+// "is anything recorded up there" would find them on every subsequent
+// restart and roll the same range back again and again. commit_log rows are
+// permanent, so each of those would be an unrepairable phantom version.
+//
+// Excluding them makes the answer a question about outstanding work rather
+// than about row existence, which is what makes the discard idempotent: the
+// second call after a discard finds nothing left to do, because there is
+// nothing left that claims to be current.
+func (s *Store) HighestLiveHeight(ctx context.Context, tx *sql.Tx) (uint64, bool, error) {
 	var n sql.NullInt64
 	err := tx.QueryRowContext(ctx, `
 		SELECT max(block_number) FROM (
 			SELECT block_number FROM blocks
 			UNION ALL
-			SELECT block_number FROM swap_events
-		) AS recorded
+			SELECT block_number FROM swap_events WHERE status <> 'orphaned'
+		) AS live
 	`).Scan(&n)
 	if err != nil {
-		return 0, false, fmt.Errorf("store: highest recorded height: %w", err)
+		return 0, false, fmt.Errorf("store: highest live height: %w", err)
 	}
 	if !n.Valid {
 		return 0, false, nil

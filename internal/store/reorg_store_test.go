@@ -10,12 +10,21 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"miniedge/blockchain/internal/testdb"
 )
 
 // openTestStore opens a Store against TEST_DATABASE_URL, skipping the
 // calling test cleanly if that env var isn't set (per project convention
 // — live-DB tests never fail just because no DB is configured), and
-// truncates the tables this file's tests touch so each test starts clean.
+// truncates the tables this package's tests touch so each test starts
+// clean.
+//
+// It is the only place in this package that opens the database, which is
+// what makes the shared-database lock unavoidable: `go test ./...` runs
+// this package and internal/chain in parallel against one database, and
+// the truncate below would otherwise delete rows out from under whichever
+// test the other package happens to be running. See internal/testdb.
 func openTestStore(t *testing.T) *Store {
 	t.Helper()
 	dsn := os.Getenv("TEST_DATABASE_URL")
@@ -25,6 +34,10 @@ func openTestStore(t *testing.T) *Store {
 	s, err := Open(context.Background(), dsn)
 	require.NoError(t, err)
 	t.Cleanup(func() { s.Close() })
+
+	release, err := testdb.Acquire(context.Background(), s.DB)
+	require.NoError(t, err)
+	t.Cleanup(release)
 
 	_, err = s.DB.ExecContext(context.Background(), "TRUNCATE swap_events, commit_log, blocks RESTART IDENTITY")
 	require.NoError(t, err)
@@ -41,7 +54,7 @@ func seedChain(t *testing.T, s *Store, from, to uint64) {
 			if err := AppendBlock(context.Background(), tx, newTestBlock(n)); err != nil {
 				return err
 			}
-			if _, err := AppendSwapEvent(context.Background(), tx, newTestSwapEvent(n, 0)); err != nil {
+			if _, _, err := AppendSwapEvent(context.Background(), tx, newTestSwapEvent(n, 0)); err != nil {
 				return err
 			}
 		}
@@ -195,15 +208,22 @@ func TestRecentBlocks_StopsAtTheFirstPairThatDoesNotLink(t *testing.T) {
 	assert.Empty(t, got)
 }
 
-// TestHighestRecordedHeight_SeesSwapRowsAboveTheLastBlockRow proves the
-// query recovery uses to find what still has to be cleared looks at both
-// tables.
+// TestHighestLiveHeight_CountsOutstandingWorkNotRowExistence pins both
+// halves of the question recovery actually asks: not "is anything recorded
+// above the resume point" but "is anything up there still claiming to be
+// current".
 //
-// A committed reorg rollback deletes the abandoned fork's blocks rows but
-// only relabels its swap rows, so heights above the resume point routinely
-// hold swap_events rows with no blocks row. Asking blocks alone would
-// under-report the range and leave those rows behind.
-func TestHighestRecordedHeight_SeesSwapRowsAboveTheLastBlockRow(t *testing.T) {
+// Both tables have to be consulted, because a committed rollback deletes
+// the abandoned fork's blocks rows while only relabelling its swap rows —
+// so a height can carry a canonical swap row with no blocks row above it,
+// and blocks alone would under-report the range recovery must clear.
+//
+// And orphaned rows have to be excluded, because they are the residue the
+// clearing itself leaves behind. Counting them would make the answer
+// permanently "yes, there is work above the resume point", so every restart
+// would roll the same range back again and append another permanent
+// commit_log row for a rollback that did not happen.
+func TestHighestLiveHeight_CountsOutstandingWorkNotRowExistence(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -212,30 +232,46 @@ func TestHighestRecordedHeight_SeesSwapRowsAboveTheLastBlockRow(t *testing.T) {
 	read := func() {
 		require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
 			var err error
-			top, any, err = s.HighestRecordedHeight(ctx, tx)
+			top, any, err = s.HighestLiveHeight(ctx, tx)
 			return err
 		}))
 	}
 
 	read()
-	assert.False(t, any, "an empty store records nothing")
+	assert.False(t, any, "an empty store has nothing outstanding")
 	assert.Zero(t, top)
 
 	seedChain(t, s, 1, 5)
-	// What a rollback of heights 4-5 leaves: the blocks rows are gone, the
-	// swap rows survive as orphaned history.
+
+	// A canonical swap row at a height whose blocks row is missing: real
+	// outstanding work that a blocks-only query cannot see.
+	_, err := s.DB.ExecContext(ctx, "DELETE FROM blocks WHERE block_number = 5")
+	require.NoError(t, err)
+
+	read()
+	require.True(t, any)
+	assert.Equal(t, uint64(5), top, "a canonical swap row still asserts something at height 5")
+
+	var maxBlockRow uint64
+	require.NoError(t, s.DB.QueryRowContext(ctx, "SELECT max(block_number) FROM blocks").Scan(&maxBlockRow))
+	assert.Equal(t, uint64(4), maxBlockRow, "blocks alone would have answered 4")
+
+	// Now clear 4-5 the way recovery does. Afterwards the swap rows are
+	// still there, orphaned — and must no longer count as outstanding.
 	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
 		_, err := s.MarkOrphaned(ctx, tx, 4, 5)
 		return err
 	}))
 
+	var orphanedRows int
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		"SELECT count(*) FROM swap_events WHERE block_number IN (4, 5) AND status = 'orphaned'").Scan(&orphanedRows))
+	require.Equal(t, 2, orphanedRows, "the rows are still recorded; only their status changed")
+
 	read()
 	require.True(t, any)
-	assert.Equal(t, uint64(5), top, "the orphaned swap rows at height 5 are still recorded history")
-
-	var maxBlockRow uint64
-	require.NoError(t, s.DB.QueryRowContext(ctx, "SELECT max(block_number) FROM blocks").Scan(&maxBlockRow))
-	assert.Equal(t, uint64(3), maxBlockRow, "blocks alone would have answered 3")
+	assert.Equal(t, uint64(3), top,
+		"orphaned rows are settled history, so clearing the range leaves nothing outstanding above 3")
 }
 
 // backendPID returns the Postgres backend process id serving tx. The
@@ -627,7 +663,7 @@ func TestMarkOrphaned_ThenReingest_CanonicalQueryReturnsOnlyNewFork(t *testing.T
 			}
 			newEvent := newTestSwapEvent(n, 0)
 			newEvent.BlockHash += "-fork"
-			if _, err := AppendSwapEvent(ctx, tx, newEvent); err != nil {
+			if _, _, err := AppendSwapEvent(ctx, tx, newEvent); err != nil {
 				return err
 			}
 		}

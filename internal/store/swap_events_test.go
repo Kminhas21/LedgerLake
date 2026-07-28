@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"os"
 	"testing"
 	"time"
 
@@ -18,22 +17,14 @@ import (
 // confirm the values round-trip and that new rows default to the
 // 'canonical' status swap_events.status starts every row in.
 func TestAppendAndQuerySwapEvent(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	s, err := Open(context.Background(), dsn)
-	require.NoError(t, err)
-	defer s.Close()
+	s := openTestStore(t)
 	ctx := context.Background()
-	_, err = s.DB.ExecContext(ctx, "TRUNCATE swap_events, commit_log, blocks RESTART IDENTITY")
-	require.NoError(t, err)
 
-	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		if err := AppendBlock(ctx, tx, newTestBlock(100)); err != nil {
 			return err
 		}
-		_, err := AppendSwapEvent(ctx, tx, newTestSwapEvent(100, 0))
+		_, _, err := AppendSwapEvent(ctx, tx, newTestSwapEvent(100, 0))
 		return err
 	})
 	require.NoError(t, err)
@@ -63,21 +54,13 @@ func TestAppendAndQuerySwapEvent(t *testing.T) {
 // AppendBlock was never called for that height). AppendSwapEvent must
 // still succeed and must store the values the caller passed in.
 func TestAppendSwapEvent_DoesNotDependOnBlocksRow(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	s, err := Open(context.Background(), dsn)
-	require.NoError(t, err)
-	defer s.Close()
+	s := openTestStore(t)
 	ctx := context.Background()
-	_, err = s.DB.ExecContext(ctx, "TRUNCATE swap_events, commit_log, blocks RESTART IDENTITY")
-	require.NoError(t, err)
 
 	ev := newTestSwapEvent(200, 0)
 	// No AppendBlock(200) call: the blocks table has no row for height 200.
-	err = s.WithTx(ctx, func(tx *sql.Tx) error {
-		_, err := AppendSwapEvent(ctx, tx, ev)
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
+		_, _, err := AppendSwapEvent(ctx, tx, ev)
 		return err
 	})
 	require.NoError(t, err)
@@ -119,13 +102,14 @@ func TestAppendSwapEvent_ReAdoptedBlockIsRestoredToCanonical(t *testing.T) {
 	require.Equal(t, "orphaned", swapStatus(t, s, newTestBlock(3).Hash))
 
 	// The same block, re-ingested because its fork became canonical again.
-	var affected int
+	var inserted, restored int
 	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		affected, err = AppendSwapEvent(ctx, tx, newTestSwapEvent(3, 0))
+		inserted, restored, err = AppendSwapEvent(ctx, tx, newTestSwapEvent(3, 0))
 		return err
 	}))
-	assert.Equal(t, 1, affected, "restoring a row is a real write and must be counted as one")
+	assert.Equal(t, 0, inserted, "the row already existed, so nothing was appended")
+	assert.Equal(t, 1, restored, "restoring a row is a real write, reported as its own outcome")
 	assert.Equal(t, "canonical", swapStatus(t, s, newTestBlock(3).Hash))
 
 	// Height 2 was never re-delivered, so it stays orphaned: the restore is
@@ -135,15 +119,51 @@ func TestAppendSwapEvent_ReAdoptedBlockIsRestoredToCanonical(t *testing.T) {
 	// And a second delivery of the now-canonical row changes nothing.
 	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		affected, err = AppendSwapEvent(ctx, tx, newTestSwapEvent(3, 0))
+		inserted, restored, err = AppendSwapEvent(ctx, tx, newTestSwapEvent(3, 0))
 		return err
 	}))
-	assert.Equal(t, 0, affected)
+	assert.Equal(t, 0, inserted)
+	assert.Equal(t, 0, restored)
 
 	var rows int
 	require.NoError(t, s.DB.QueryRowContext(ctx,
 		"SELECT count(*) FROM swap_events WHERE block_number = 3").Scan(&rows))
 	assert.Equal(t, 1, rows, "no duplicate row was ever created")
+}
+
+// TestAppendSwapEvent_RestoreNeverTouchesAFinalizedRow pins the structural
+// half of the finalized-immutability rule on the one write that was missing
+// it.
+//
+// Every other statement that writes swap_events.status carries
+// `confidence <> 'finalized'` on the statement itself, not just in a guard
+// the caller is trusted to have run (see MarkOrphaned). The restore added
+// by the un-orphaning path did not, which made it the one place a finalized
+// row could be rewritten.
+//
+// The fixture is unreachable through the code — MarkOrphaned refuses to
+// orphan a finalized row in the first place — so it is built with direct
+// SQL. That is the point: the predicate exists for the state no caller is
+// supposed to be able to produce.
+func TestAppendSwapEvent_RestoreNeverTouchesAFinalizedRow(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedChain(t, s, 1, 3)
+
+	_, err := s.DB.ExecContext(ctx,
+		"UPDATE swap_events SET status = 'orphaned', confidence = 'finalized' WHERE block_number = 3")
+	require.NoError(t, err)
+
+	var inserted, restored int
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		inserted, restored, err = AppendSwapEvent(ctx, tx, newTestSwapEvent(3, 0))
+		return err
+	}))
+	assert.Equal(t, 0, inserted)
+	assert.Equal(t, 0, restored, "a finalized row is immutable, so nothing was restored")
+	assert.Equal(t, "orphaned", swapStatus(t, s, newTestBlock(3).Hash),
+		"the DML itself must exclude finalized rows, not rely on a caller-side guard")
 }
 
 // swapStatus reads the status of the one swap row belonging to a block
@@ -163,23 +183,15 @@ func swapStatus(t *testing.T, s *Store, blockHash string) string {
 // already processed (e.g. after a reconnect-triggered gap backfill
 // re-fetches a block it had already ingested).
 func TestAppendSwapEvent_DuplicateIsNoOp(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	s, err := Open(context.Background(), dsn)
-	require.NoError(t, err)
-	defer s.Close()
+	s := openTestStore(t)
 	ctx := context.Background()
-	_, err = s.DB.ExecContext(ctx, "TRUNCATE swap_events, commit_log, blocks RESTART IDENTITY")
-	require.NoError(t, err)
 
 	ev := newTestSwapEvent(300, 0)
 	insert := func() (int, error) {
 		var inserted int
 		err := s.WithTx(ctx, func(tx *sql.Tx) error {
 			var err error
-			inserted, err = AppendSwapEvent(ctx, tx, ev)
+			inserted, _, err = AppendSwapEvent(ctx, tx, ev)
 			return err
 		})
 		return inserted, err
@@ -209,20 +221,12 @@ func TestAppendSwapEvent_DuplicateIsNoOp(t *testing.T) {
 // only version history, so each call must produce a new id, never reuse
 // or update an existing one.
 func TestRecordCommit(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	s, err := Open(context.Background(), dsn)
-	require.NoError(t, err)
-	defer s.Close()
+	s := openTestStore(t)
 	ctx := context.Background()
-	_, err = s.DB.ExecContext(ctx, "TRUNCATE swap_events, commit_log, blocks RESTART IDENTITY")
-	require.NoError(t, err)
 
 	start, end := uint64(100), uint64(100)
 	var firstID, secondID int64
-	err = s.WithTx(ctx, func(tx *sql.Tx) error {
+	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
 		firstID, err = RecordCommit(ctx, tx, "swap_events", "append", &start, &end, 1, nil)
 		return err

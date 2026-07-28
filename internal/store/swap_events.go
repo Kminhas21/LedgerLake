@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -96,14 +97,31 @@ func AppendBlock(ctx context.Context, tx *sql.Tx, b *Block) error {
 // still never rewritten — status is the mutable "which fork won" label,
 // and this is orphaning's exact inverse.
 //
-// It returns how many rows actually changed — 1 for a new log or a
-// restored one, 0 for a re-delivery that changed nothing. Callers need
-// that distinction to keep commit_log honest: commit_log rows are
-// permanent, so recording an 'append' version for a retry that wrote
-// nothing would leave the ledger's history claiming a write that never
-// happened.
-func AppendSwapEvent(ctx context.Context, tx *sql.Tx, e *SwapEvent) (int, error) {
-	res, err := tx.ExecContext(ctx, `
+// The restore carries the same `confidence <> 'finalized'` predicate every
+// other write to swap_events.status carries (see MarkOrphaned). A finalized
+// row is immutable, so it should never be orphaned in the first place and
+// this branch should be unreachable — but "unreachable" is what the
+// predicate is for. It is what makes the guarantee structural rather than
+// dependent on every caller upstream being correct.
+//
+// It returns the two outcomes separately — inserted (a log stored for the
+// first time) and restored (an orphaned row put back to canonical) —
+// because they are different events and commit_log has to describe them
+// differently. Lumping them together made a restore look like an append,
+// so anything replaying commit_log to reconstruct appended-row counts
+// double-counted that height. A re-delivery that changed nothing returns
+// (0, 0): commit_log rows are permanent, so a version claiming a write that
+// never happened would misdescribe the ledger forever.
+func AppendSwapEvent(ctx context.Context, tx *sql.Tx, e *SwapEvent) (inserted, restored int, err error) {
+	// xmax distinguishes the two branches of an upsert: Postgres leaves it
+	// at 0 on a freshly inserted row and sets it on a row the statement
+	// updated instead. It is the standard way to ask "did this INSERT
+	// ... ON CONFLICT actually insert?", and the alternative — a separate
+	// INSERT then UPDATE — would double the statements per log for the same
+	// answer. When the DO UPDATE's WHERE excludes the row, nothing is
+	// written and nothing is returned, which surfaces as sql.ErrNoRows.
+	var wasInsert bool
+	queryErr := tx.QueryRowContext(ctx, `
 		INSERT INTO swap_events
 		  (block_number, block_hash, parent_hash, log_index, tx_hash,
 		   pool_address, sender, amount0, amount1, sqrt_price_x96, tick, liquidity,
@@ -112,16 +130,20 @@ func AppendSwapEvent(ctx context.Context, tx *sql.Tx, e *SwapEvent) (int, error)
 		ON CONFLICT (block_hash, log_index) DO UPDATE
 		  SET status = 'canonical'
 		  WHERE swap_events.status = 'orphaned'
+		    AND swap_events.confidence <> 'finalized'
+		RETURNING (xmax = 0)
 	`, e.BlockNumber, e.BlockHash, e.ParentHash, e.LogIndex, e.TxHash, e.Pool, e.Sender,
-		e.Amount0, e.Amount1, e.SqrtPX96, e.Tick, e.Liquidity, e.BlockTimestamp)
-	if err != nil {
-		return 0, fmt.Errorf("store: append swap event: %w", err)
+		e.Amount0, e.Amount1, e.SqrtPX96, e.Tick, e.Liquidity, e.BlockTimestamp).Scan(&wasInsert)
+	if errors.Is(queryErr, sql.ErrNoRows) {
+		return 0, 0, nil
 	}
-	rows, err := res.RowsAffected()
-	if err != nil {
-		return 0, fmt.Errorf("store: append swap event: rows affected: %w", err)
+	if queryErr != nil {
+		return 0, 0, fmt.Errorf("store: append swap event: %w", queryErr)
 	}
-	return int(rows), nil
+	if wasInsert {
+		return 1, 0, nil
+	}
+	return 0, 1, nil
 }
 
 // RecordCommit appends one row to commit_log describing a write operation
