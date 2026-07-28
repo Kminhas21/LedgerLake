@@ -14,7 +14,9 @@ for the implementation plan.
 ## Database setup
 
 Apply every migration in `migrations/`, in filename order, before starting
-the indexer:
+the indexer.
+
+**On an empty database**, apply all of them:
 
 ```bash
 for f in migrations/*.up.sql; do
@@ -22,10 +24,27 @@ for f in migrations/*.up.sql; do
 done
 ```
 
+**On a database that already has some migrations**, apply only the ones it
+is missing — the startup check below names them. Do not re-run the loop
+above: migrations `001` and `002` are not idempotent and abort with
+`relation "swap_events" already exists`, which would stop the loop before
+it reaches the migration you actually need.
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/003_commit_log_restore.up.sql
+```
+
 **`-v ON_ERROR_STOP=1` is not optional.** Without it psql exits 0 even when
 a migration failed and rolled back, so the exit code alone is no proof the
-schema changed. Each migration is wrapped in `BEGIN`/`COMMIT` and applies
-completely or not at all, and re-running one is harmless.
+schema changed.
+
+There is no migration runner and no `schema_migrations` table yet, so
+nothing records which migrations a database has. The startup check is what
+tells you; applying them is manual.
+
+Migration `003` is wrapped in `BEGIN`/`COMMIT`, verifies its own
+postcondition, and is safe to re-run. `001` and `002` are neither
+transactional nor re-runnable.
 
 The indexer verifies at startup that the schema supports what the build
 needs and refuses to run otherwise, naming the migration to apply:
