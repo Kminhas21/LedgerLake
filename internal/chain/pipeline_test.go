@@ -3,7 +3,9 @@ package chain
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"log/slog"
 	"math/big"
 	"os"
 	"strconv"
@@ -1158,6 +1160,83 @@ func TestCrashRecovery_ReorgThenCrashThenADifferentFork(t *testing.T) {
 		"two reorgs must not share one rollback row")
 }
 
+// TestIngestor_ReorgDuringABackfillDoesNotDiscardItsRewind is the probe for
+// silent, permanent data loss on a well-behaved node with no crash.
+//
+// A backfill dispatches several heights in one processBlock call, and any
+// one of those dispatches can resolve a reorg — the node is entitled to
+// serve height 6 from the chain that was canonical when it was asked, and
+// height 7 from the chain that replaced it a moment later. Resolving that
+// reorg deletes the blocks rows it abandoned (here, the height 6 the same
+// loop had just written) and fires RewindTo so they get re-fetched.
+//
+// The rewind was then thrown away by the very loop that caused it, because
+// the clear at the end of the backfill did not distinguish "the request
+// this loop set out to satisfy" from "a request that arrived while it was
+// running". The result passes every check the system has: processBlock
+// returns nil, nothing halts, and blocks has no non-linking pair — because
+// the missing height leaves no pair to compare. The cursor has advanced
+// past it, so no later head looks back, and only a restart would notice.
+//
+// CheckDescendant cannot catch this one: when height 6 is dispatched
+// nothing is recorded at 7 yet, so there is no assertion to contradict.
+func TestIngestor_ReorgDuringABackfillDoesNotDiscardItsRewind(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+	client := newFakeRPCClient()
+
+	ix := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, ix, client, 5)
+
+	// The fork rooted at 5. The node still answers height 6 with the
+	// original chain's block — correct at the instant it is asked — and
+	// answers 7 and up from the fork, which is what makes the reorg surface
+	// in the middle of the backfill rather than at its head.
+	fork6 := forkBlock(6, canonicalHash(5))
+	fork7 := forkBlock(7, fork6.Hash)
+	fork8 := forkBlock(8, fork7.Hash)
+	fork9 := forkBlock(9, fork8.Hash)
+	fork10 := forkBlock(10, fork9.Hash)
+
+	client.addBlock(pipelineBlock(6))
+	client.setLogs(6, swapLogFor(pipelineBlock(6), 0))
+	fetcher.add(fork6) // the detector reaches 6b by hash during the walk
+	for _, b := range []*Block{fork7, fork8, fork9} {
+		client.addBlock(b)
+		client.setLogs(b.Number, swapLogFor(b, 0))
+	}
+
+	// Head 9b, with 6, 7, 8 to backfill first.
+	require.NoError(t, ix.Ingestor.processBlock(ctx, fork9))
+	require.NoError(t, ix.Pipeline.Halted())
+
+	// The reorg was resolved correctly, which is what makes the hole it
+	// left so quiet: height 6 is simply absent.
+	require.Equal(t, "", blockHashAt(t, s, 6), "the rollback deleted the height the backfill had just written")
+	require.Equal(t, 0, nonLinkingPairs(t, s), "a missing height leaves no pair to contradict anything")
+	assert.True(t, ix.Ingestor.hasRewind,
+		"the reorg's rewind must survive the backfill that caused it")
+
+	// The node has now caught up and serves the fork at height 6 too. The
+	// next head must refill the hole rather than stepping over it.
+	client.addBlock(fork6)
+	client.setLogs(6, swapLogFor(fork6, 0))
+	client.addBlock(fork10)
+	client.setLogs(10, swapLogFor(fork10, 0))
+	require.NoError(t, ix.Ingestor.processBlock(ctx, fork10))
+
+	assert.Equal(t, fork6.Hash, blockHashAt(t, s, 6), "height 6 must be re-fetched on the new fork")
+	assert.Equal(t, 0, nonLinkingPairs(t, s))
+	assert.Equal(t, 0, countRows(t, s,
+		"SELECT count(*) FROM blocks b WHERE b.block_number < (SELECT max(block_number) FROM blocks)"+
+			" AND NOT EXISTS (SELECT 1 FROM blocks n WHERE n.block_number = b.block_number + 1)"),
+		"recorded history must have no gaps")
+	assert.Equal(t, 1, countRows(t, s,
+		"SELECT count(*) FROM swap_events WHERE block_number = 6 AND status = 'canonical'"),
+		"height 6's swaps must not be lost")
+	assert.NoError(t, ix.Pipeline.Halted())
+}
+
 // TestPipeline_ResumeIsIdempotent is the regression test for a version
 // history that grew on every restart.
 //
@@ -1297,6 +1376,229 @@ func TestPipeline_RestoringAnOrphanedRowIsNotVersionedAsAnAppend(t *testing.T) {
 		  WHERE operation = 'append' ORDER BY version_id DESC LIMIT 1`).Scan(&start, &affected))
 	assert.Equal(t, 6, start)
 	assert.Equal(t, 1, affected)
+}
+
+// replayCommitLog walks the version history in order and returns both the
+// sequence of operations and the number of canonical swap rows the log says
+// should exist.
+//
+// This is what commit_log is *for*: replaying it in version_id order has to
+// reconstruct true state. Each operation moves the canonical row count by
+// its own recorded count — an append adds rows that did not exist, a
+// rollback takes rows out of canonical, and a restore puts back rows that
+// were already stored. Folding restores into appends is what breaks it:
+// the arithmetic still balances, but the log then claims rows were appended
+// that the ledger already held, so anything reconstructing appended-row
+// counts per height double-counts them.
+func replayCommitLog(t *testing.T, s *store.Store) (ops []string, canonical int) {
+	t.Helper()
+	rows, err := s.DB.QueryContext(context.Background(),
+		"SELECT operation, affected_row_count FROM commit_log ORDER BY version_id")
+	require.NoError(t, err)
+	defer rows.Close()
+
+	for rows.Next() {
+		var op string
+		var n int
+		require.NoError(t, rows.Scan(&op, &n))
+		ops = append(ops, op)
+		switch op {
+		case "append", "restore":
+			canonical += n
+		case "rollback":
+			canonical -= n
+		default:
+			t.Fatalf("replay does not know how to apply operation %q", op)
+		}
+	}
+	require.NoError(t, rows.Err())
+	return ops, canonical
+}
+
+// TestPipeline_CommitLogReplaysToTrueStateAcrossAReAdoption is the test the
+// 'restore' operation exists for.
+//
+// It drives the full shape — five canonical blocks, a reorg that orphans
+// two of them, a crash, and the original chain winning again so those exact
+// rows are re-adopted — and then replays commit_log from scratch and checks
+// the answer against the database. That is the promise the version history
+// makes, and a re-adoption is the case where it is easiest to break: the
+// restored rows are neither new (so they are not appends) nor gone (so no
+// rollback describes them), and a log that omits them or mislabels them
+// reconstructs a row count that the table itself contradicts.
+func TestPipeline_CommitLogReplaysToTrueStateAcrossAReAdoption(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+	client := newFakeRPCClient()
+
+	first := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, first, client, 5)
+
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fetcher.add(fork4)
+	client.addBlock(fork5)
+	client.setLogs(5, swapLogFor(fork5, 0))
+	require.NoError(t, first.Ingestor.processBlock(ctx, fork5))
+
+	// --- crash. The original chain wins and extends to 6, so heights 4 and
+	// 5 come back under the very block hashes that were orphaned.
+	for n := uint64(4); n <= 6; n++ {
+		b := pipelineBlock(n)
+		client.addBlock(b)
+		client.setLogs(n, swapLogFor(b, 0))
+	}
+	second := newIndexerOn(t, s, client, fetcher)
+	resumeAt, _, err := second.Pipeline.Resume(ctx)
+	require.NoError(t, err)
+	second.Ingestor.SeedCursor(resumeAt)
+	require.NoError(t, second.Ingestor.processBlock(ctx, pipelineBlock(6)))
+	require.NoError(t, second.Pipeline.Halted())
+
+	ops, replayed := replayCommitLog(t, s)
+
+	// Every write the ledger made, in order: five appends, the reorg's
+	// rollback, the fork tip's append, the restart's discard, the two
+	// re-adoptions, and the one genuinely new height.
+	assert.Equal(t, []string{
+		"append", "append", "append", "append", "append",
+		"rollback", "append",
+		"rollback", "restore", "restore", "append",
+	}, ops)
+
+	actual := countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'canonical'")
+	assert.Equal(t, actual, replayed,
+		"replaying commit_log must reconstruct the canonical row count the table actually holds")
+	assert.Equal(t, 6, actual)
+
+	// And the restores describe the heights that were re-adopted, with a
+	// truthful count each.
+	var restoreHeights []int
+	restoreRows, err := s.DB.QueryContext(ctx,
+		"SELECT block_range_start, affected_row_count FROM commit_log WHERE operation = 'restore' ORDER BY version_id")
+	require.NoError(t, err)
+	defer restoreRows.Close()
+	for restoreRows.Next() {
+		var height, n int
+		require.NoError(t, restoreRows.Scan(&height, &n))
+		assert.Equal(t, 1, n, "height %d restored one row", height)
+		restoreHeights = append(restoreHeights, height)
+	}
+	require.NoError(t, restoreRows.Err())
+	assert.Equal(t, []int{4, 5}, restoreHeights)
+}
+
+// onRecordHandler is a slog.Handler that runs fn for every record whose
+// message matches, so a test can observe *when* a log line is emitted
+// relative to other work rather than only that it was.
+type onRecordHandler struct {
+	msg string
+	fn  func(slog.Record)
+}
+
+func (h *onRecordHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *onRecordHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *onRecordHandler) WithGroup(string) slog.Handler            { return h }
+func (h *onRecordHandler) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == h.msg {
+		h.fn(r)
+	}
+	return nil
+}
+
+// TestPipeline_RestoreIsLoggedOnlyAfterItCommits proves the operator log
+// does not claim a change the database has not accepted.
+//
+// Emitted inside the transaction, the line announced "rows=N restored"
+// while the write could still roll back — a durable-sounding claim about
+// something that might never happen, in the one channel an operator
+// actually reads.
+//
+// The test does not take the code's word for the ordering. When the line
+// fires it queries the database over a *different* connection: an
+// uncommitted insert is invisible there under READ COMMITTED, so seeing the
+// restore's commit_log row is proof the transaction had already committed.
+func TestPipeline_RestoreIsLoggedOnlyAfterItCommits(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+	client := newFakeRPCClient()
+
+	first := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, first, client, 5)
+
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fetcher.add(fork4)
+	client.addBlock(fork5)
+	client.setLogs(5, swapLogFor(fork5, 0))
+	require.NoError(t, first.Ingestor.processBlock(ctx, fork5))
+
+	// A restarted pipeline that logs through the observer.
+	var seenAtLogTime []int
+	logger := slog.New(&onRecordHandler{
+		msg: "restored orphaned swap rows to canonical",
+		fn: func(slog.Record) {
+			seenAtLogTime = append(seenAtLogTime, countRows(t, s,
+				"SELECT count(*) FROM commit_log WHERE operation = 'restore'"))
+		},
+	})
+
+	restarted := NewPipeline(s, NewReorgDetector(fetcher, 64), logger)
+	resumeAt, _, err := restarted.Resume(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint64(3), resumeAt)
+
+	// Re-adopt height 4 under the block hash the rollback orphaned.
+	b := pipelineBlock(4)
+	require.NoError(t, restarted.OnBlock(ctx, b, []Log{swapLogFor(b, 0)}))
+
+	require.Len(t, seenAtLogTime, 1, "the restore must be logged exactly once")
+	assert.Equal(t, 1, seenAtLogTime[0],
+		"the restore's version row must already be visible to another connection when the line is logged")
+}
+
+// TestPipeline_RejectsANilBlock covers a panic rather than a wrong answer.
+// Every path through OnBlock reads b.Number — including the error paths, so
+// a nil block would have crashed while formatting the very error meant to
+// report it. Unreachable from the ingestor today, which is exactly why it
+// needs pinning rather than assuming.
+func TestPipeline_RejectsANilBlock(t *testing.T) {
+	p, _, s := newTestPipeline(t, 64)
+
+	err := p.OnBlock(context.Background(), nil, nil)
+	require.Error(t, err)
+	assert.NoError(t, p.Halted(), "a bad call is not an index-consistency failure")
+	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM blocks"))
+}
+
+// TestPipeline_ResumeRefusesWhenHalted proves recovery obeys the halt like
+// every other write path.
+//
+// Resume writes: its discard orphans rows and records a version. A halted
+// pipeline is one whose index can no longer be proven consistent, so having
+// recovery decide what to throw away on the strength of that index is the
+// one thing that must not happen next.
+func TestPipeline_ResumeRefusesWhenHalted(t *testing.T) {
+	p, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+
+	for n := uint64(1); n <= 5; n++ {
+		require.NoError(t, feed(t, p, pipelineBlock(n)))
+	}
+	// A hole, so there is something a discard would act on.
+	_, err := s.DB.ExecContext(ctx, "DELETE FROM blocks WHERE block_number = 4")
+	require.NoError(t, err)
+
+	halted := NewPipeline(s, NewReorgDetector(fetcher, 64), testLogger())
+	halted.halt(errors.New("index consistency cannot be proven"))
+
+	_, _, err = halted.Resume(ctx)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrPipelineHalted)
+
+	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
+		"a halted pipeline must not discard anything")
+	assert.Equal(t, "canonical", swapStatusFor(t, s, canonicalHash(5)))
 }
 
 // TestPipeline_StaleBlockByNumberIsRejected is the probe for the hole the

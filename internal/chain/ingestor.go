@@ -291,33 +291,63 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 // depth-1 reorg on any mismatch; see ReorgEvent for why that was wrong and
 // what replaced it.
 func (i *Ingestor) processBlock(ctx context.Context, b *Block) error {
+	// Take the pending rewind now rather than clearing it at the end.
+	//
+	// The end is too late, because the dispatches below can request a
+	// rewind of their own: a backfill spanning several heights can resolve
+	// a reorg partway through, and resolving one deletes the blocks rows it
+	// abandons — including heights this very loop has already written. A
+	// clear at the end cannot tell that fresh request apart from the one
+	// the loop set out to satisfy, so it discarded both, leaving a hole
+	// the cursor had already moved past. Nothing errors, nothing halts, and
+	// no later head looks back.
+	//
+	// Taking it up front means anything RewindTo records from here on is
+	// unambiguously new. What that costs is the reason the clear was moved
+	// to the end in the first place — a failed backfill would lose the
+	// request — so every failure path below puts it back.
 	from := i.lastBlock
-	if i.hasRewind && i.rewindTarget < from {
-		from = i.rewindTarget
+	consumedTarget, hadRewind := i.rewindTarget, i.hasRewind
+	if hadRewind && consumedTarget < from {
+		from = consumedTarget
 	}
+	i.hasRewind = false
 
 	if from != 0 && b.Number > from+1 {
 		for n := from + 1; n < b.Number; n++ {
 			gapBlock, err := i.client.BlockByNumber(ctx, n)
 			if err != nil {
+				i.restoreRewind(hadRewind, consumedTarget)
 				return fmt.Errorf("ingestor: backfill block %d: %w", n, err)
 			}
 			if err := i.dispatchBlock(ctx, gapBlock); err != nil {
+				i.restoreRewind(hadRewind, consumedTarget)
 				return fmt.Errorf("ingestor: backfill block %d: %w", n, err)
 			}
 		}
 	}
 
-	// The rewind is cleared only once the range it asked for has actually
-	// been filled. Clearing it up front loses it the moment a backfill
-	// fails partway — and a node that cannot yet serve a height on the new
-	// fork is the *normal* condition right after a reorg, not an exotic
-	// one. The request would be gone, the next head would backfill from
-	// the cursor instead, and those heights would be skipped for good with
-	// no error ever raised again.
-	i.hasRewind = false
+	if err := i.dispatchBlock(ctx, b); err != nil {
+		i.restoreRewind(hadRewind, consumedTarget)
+		return err
+	}
+	return nil
+}
 
-	return i.dispatchBlock(ctx, b)
+// restoreRewind puts back a rewind request that this call took but did not
+// manage to fill, without losing a deeper one that arrived meanwhile.
+//
+// A node that cannot yet serve a height on a new fork is the *normal*
+// condition right after a reorg, so a backfill failing partway is expected
+// rather than exotic. Without this the request would be gone, the next head
+// would backfill from the cursor instead, and those heights would be
+// skipped for good with no error ever raised again. Going back through
+// RewindTo rather than assigning the fields directly is what keeps the
+// deeper of the two targets when the dispatches also asked for one.
+func (i *Ingestor) restoreRewind(had bool, target uint64) {
+	if had {
+		i.RewindTo(target)
+	}
 }
 
 // dispatchBlock sends one block together with its pool Swap logs to the

@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,16 +14,20 @@ func TestOpen_RequiresDSN(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// TestOpen_Succeeds goes through openTestStore like every other live-DB
+// test in this package, even though it is testing Open itself and touches
+// none of the shared tables.
+//
+// Opening it by hand would work today. The reason not to is that
+// "openTestStore is the only place this package opens the database" is what
+// makes the cross-package lock unavoidable rather than merely available —
+// and a single exception is all it takes for the next test to be written
+// from this one as the template. openTestStore calls Open, so the thing
+// under test is still exercised.
 func TestOpen_Succeeds(t *testing.T) {
-	dsn := os.Getenv("TEST_DATABASE_URL")
-	if dsn == "" {
-		t.Skip("TEST_DATABASE_URL not set; skipping live DB test")
-	}
-	s, err := Open(context.Background(), dsn)
-	require.NoError(t, err)
+	s := openTestStore(t)
 	require.NotNil(t, s)
-	defer s.Close()
 
-	err = s.WithTx(context.Background(), func(tx *sql.Tx) error { return nil })
+	err := s.WithTx(context.Background(), func(tx *sql.Tx) error { return nil })
 	assert.NoError(t, err)
 }

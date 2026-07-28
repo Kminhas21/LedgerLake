@@ -143,6 +143,12 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 	if err := p.Halted(); err != nil {
 		return err
 	}
+	// Unreachable from the ingestor, which never dispatches a nil block —
+	// but every path below reads b.Number, including the error paths, so a
+	// nil here would panic while formatting the error that reported it.
+	if b == nil {
+		return fmt.Errorf("chain: pipeline: nil block")
+	}
 
 	// Before anything is consumed or written: does recorded history already
 	// say a different block sits at this height? A block obtained by number
@@ -204,6 +210,10 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 	// type comment — so the write that resolves it gets exactly one
 	// attempt.
 	//
+	// inserted and restored are read after the transaction commits, so they
+	// are declared out here rather than inside the closure.
+	inserted, restored := 0, 0
+
 	// WithTx opens transactions at Postgres's default READ COMMITTED. That
 	// is enough here: what the invariants need is atomicity — all of these
 	// statements commit together or none do — not isolation from
@@ -230,7 +240,7 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 			return err
 		}
 
-		inserted, restored := 0, 0
+		inserted, restored = 0, 0
 		for _, e := range events {
 			ins, res, err := store.AppendSwapEvent(ctx, tx, e)
 			if err != nil {
@@ -239,17 +249,20 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 			inserted += ins
 			restored += res
 		}
+
+		from, to := b.Number, b.Number
+		// A restore is a row this index already held, put back to canonical
+		// because the fork it belongs to won again. It gets its own version
+		// rather than being folded into the append, because replaying the
+		// log has to reconstruct true state for every row: an append says
+		// "+n rows that did not exist", a restore says "+n rows that did".
+		// Counting a restore as an append double-counts rows the ledger
+		// already had. It lands in this transaction, so the version and the
+		// status change it describes commit together or not at all.
 		if restored > 0 {
-			// A restore is a row this index already held, put back to
-			// canonical because the fork it belongs to won again. It is not
-			// an append, and versioning it as one would make anything
-			// replaying commit_log count the height's rows twice. It
-			// currently gets no version row of its own, because commit_log's
-			// CHECK constraint allows only append/rollback/schema_change and
-			// adding a value is a migration — see the report. Logged so the
-			// gap is visible rather than silent.
-			p.logger.Info("restored orphaned swap rows to canonical",
-				"block", b.Number, "hash", b.Hash, "rows", restored)
+			if _, err := store.RecordCommit(ctx, tx, "swap_events", "restore", &from, &to, restored, nil); err != nil {
+				return err
+			}
 		}
 		// No rows inserted, no append version. Either the block genuinely
 		// carried no swaps, or this is a re-delivery of a height already
@@ -258,12 +271,20 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 		if inserted == 0 {
 			return nil
 		}
-		from, to := b.Number, b.Number
 		_, err := store.RecordCommit(ctx, tx, "swap_events", "append", &from, &to, inserted, nil)
 		return err
 	})
 	if txErr != nil {
 		return p.failWithReorgInFlight(ev, fmt.Errorf("chain: pipeline: append block %d: %w", b.Number, txErr))
+	}
+
+	// Logged only now the transaction has committed. Inside it this claimed
+	// rows were restored while the write could still roll back, which left
+	// the operator log asserting a durable-sounding change that never
+	// happened.
+	if restored > 0 {
+		p.logger.Info("restored orphaned swap rows to canonical",
+			"block", b.Number, "hash", b.Hash, "rows", restored)
 	}
 
 	// Committed. From here the reorg is durable, so an error is once again
@@ -386,6 +407,15 @@ func (p *Pipeline) OnReorg(ctx context.Context, ev ReorgEvent) error {
 // restarting, that would wedge on the same head every time. blocks already
 // stores parent_hash, so this is one query and no network call.
 func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
+	// Resume writes — the discard below orphans rows and records a version —
+	// so it owes the same refusal every other write path owes. A halted
+	// pipeline is one whose index can no longer be proven consistent, and
+	// recovery deciding what to throw away on the strength of that index is
+	// exactly what must not happen next.
+	if err := p.Halted(); err != nil {
+		return 0, "", err
+	}
+
 	var number uint64
 	var hash string
 	var window []store.Block

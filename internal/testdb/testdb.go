@@ -18,6 +18,12 @@
 // deliberate. A suite that is only correct when invoked with a special flag
 // misleads every future task — the ordinary command has to be the correct
 // one.
+//
+// For that to hold, each package must open the live database in exactly one
+// helper, and that helper must Acquire. A test that opens its own
+// connection bypasses the lock silently and becomes the template the next
+// one is copied from, so the single entry point is the invariant here, not
+// a convention.
 package testdb
 
 import (
