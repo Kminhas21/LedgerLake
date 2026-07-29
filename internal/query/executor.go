@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // MaxRows is the hard bound on how many rows one Execute call will return.
@@ -31,75 +32,173 @@ const MaxRows = 10000
 // without matching on message text.
 var ErrTooManyRows = errors.New("query: result set exceeds the row cap")
 
-// columnType is how a swap_events column behaves in a comparison. It is
-// coarser than the SQL type on purpose: what the executor needs to decide is
-// which cast (if any) to put on the bound parameter and which literals are
-// acceptable, and that is the same answer for every text column.
+// errUnknownColumn marks "this name is not a column of the table". Execute
+// matches on it to decide that its cached picture of the schema might be out
+// of date and worth re-reading before it refuses the query. Callers see the
+// wrapped message, which names the column and lists the real ones.
+var errUnknownColumn = errors.New("unknown column")
+
+// columnType is how a column behaves in a comparison. It is coarser than the
+// SQL type on purpose: what the executor needs to decide is which cast (if
+// any) to put on the bound parameter and which literals are acceptable, and
+// that is the same answer for every text column.
 type columnType int
 
 const (
-	colBigint columnType = iota
+	// colUnsupported is the zero value on purpose, so a Postgres type with no
+	// entry in postgresTypes lands here rather than being mistaken for a real
+	// type. Such a column can still be selected — reading a value needs no
+	// type knowledge — but cannot be compared against a literal.
+	colUnsupported columnType = iota
+	colBigint
 	colInt
 	colNumeric
 	colText
 	colTimestamp
+	colBool
 )
 
-// column is one swap_events column and its type.
-type column struct {
-	name string
-	typ  columnType
-}
-
-// swapEventsSchema is swap_events as migrations/001_init.up.sql defines it,
-// in table order.
+// postgresTypes maps information_schema.columns.data_type onto the coarse
+// kinds above. This mapping genuinely is fixed — it describes Postgres, not
+// this project's schema — which is why it is the one part of the column
+// picture that stays hardcoded.
 //
-// It is a hand-maintained copy of the migration rather than something read
-// from information_schema, which is a real trade-off worth stating: a column
-// added later by store.AddColumn (schema evolution, task 8) is not queryable
-// through this package until it is added here too, and the failure mode is a
-// clear "unknown column" error rather than anything silent. Keeping the list
-// static keeps Execute free of a catalog round trip per call and makes the
-// set of legal identifiers something you can read off the page.
-var swapEventsSchema = []column{
-	{"id", colBigint},
-	{"block_number", colBigint},
-	{"block_hash", colText},
-	{"parent_hash", colText},
-	{"log_index", colInt},
-	{"tx_hash", colText},
-	{"pool_address", colText},
-	{"sender", colText},
-	{"amount0", colNumeric},
-	{"amount1", colNumeric},
-	{"sqrt_price_x96", colNumeric},
-	{"tick", colInt},
-	{"liquidity", colNumeric},
-	{"block_timestamp", colTimestamp},
-	{"ingested_at", colTimestamp},
-	{"confidence", colText},
-	{"status", colText},
+// The six types store.AddColumn can create (NUMERIC, TEXT, BIGINT, INT,
+// BOOLEAN, TIMESTAMPTZ) are all here, so any column schema evolution adds is
+// both selectable and filterable. Anything else — a column added by a future
+// hand-written migration with a type this table has never held — is
+// selectable but not filterable, with an error that says so.
+var postgresTypes = map[string]columnType{
+	"bigint":                      colBigint,
+	"integer":                     colInt,
+	"smallint":                    colInt,
+	"numeric":                     colNumeric,
+	"text":                        colText,
+	"character varying":           colText,
+	"character":                   colText,
+	"boolean":                     colBool,
+	"timestamp with time zone":    colTimestamp,
+	"timestamp without time zone": colTimestamp,
 }
 
-// swapEventsColumns indexes swapEventsSchema by name.
-var swapEventsColumns = func() map[string]columnType {
-	m := make(map[string]columnType, len(swapEventsSchema))
-	for _, c := range swapEventsSchema {
-		m[c.name] = c.typ
-	}
-	return m
-}()
+// column is one column of the table being queried.
+type column struct {
+	name     string
+	typ      columnType
+	pgType   string // the raw information_schema data_type, for error messages
+	position int
+}
 
-// columnList is the human-readable list of legal column names, for error
-// messages: an error that says a name is wrong without saying what would be
-// right sends the user to the source.
-var columnList = func() string {
-	names := make([]string, len(swapEventsSchema))
-	for i, c := range swapEventsSchema {
-		names[i] = c.name
+// tableSchema is the set of columns a table has, in table order.
+type tableSchema struct {
+	columns []column
+	byName  map[string]column
+}
+
+// names lists the column names for error messages: an error that says a name
+// is wrong without saying what would be right sends the reader to the source.
+func (s *tableSchema) names() string {
+	out := make([]string, len(s.columns))
+	for i, c := range s.columns {
+		out[i] = c.name
 	}
-	return strings.Join(names, ", ")
-}()
+	return strings.Join(out, ", ")
+}
+
+// The schema cache. Reading information_schema on every query would be a
+// round trip per call for an answer that changes perhaps twice a year, so the
+// answer is cached per *sql.DB for the life of the process.
+//
+// Keying on the *sql.DB is what makes the cache safe when a process holds
+// pools against more than one database (the test suite does): two pools never
+// share an entry. The entries are never evicted, which is fine for a program
+// that opens a handful of pools and would be a leak for one that opens pools
+// per request — that is not a shape anything here uses.
+//
+// Staleness can only ever run in one direction that matters. A column added
+// after the cache was filled is missing from it, and both paths that could
+// hide that are closed: a *named* column that misses triggers a re-read
+// before the query is refused (see Execute), and `SELECT *`, which has no
+// name to miss on, re-reads unconditionally. A column *dropped* after the
+// cache was filled is the opposite case — the stale entry names a column that
+// no longer exists, and Postgres rejects the statement loudly rather than
+// answering it wrongly. Neither direction can produce a quietly incomplete
+// answer, which is the property that matters.
+var (
+	schemaCacheMu sync.RWMutex
+	schemaCache   = map[*sql.DB]*tableSchema{}
+)
+
+// cachedSchema returns the cached schema for db, loading it on first use.
+func cachedSchema(ctx context.Context, db *sql.DB, table string) (*tableSchema, error) {
+	schemaCacheMu.RLock()
+	s, ok := schemaCache[db]
+	schemaCacheMu.RUnlock()
+	if ok {
+		return s, nil
+	}
+	return refreshSchema(ctx, db, table)
+}
+
+// refreshSchema re-reads the table's columns and replaces the cache entry.
+func refreshSchema(ctx context.Context, db *sql.DB, table string) (*tableSchema, error) {
+	s, err := loadSchema(ctx, db, table)
+	if err != nil {
+		return nil, err
+	}
+	schemaCacheMu.Lock()
+	schemaCache[db] = s
+	schemaCacheMu.Unlock()
+	return s, nil
+}
+
+// loadSchema reads a table's columns from the catalog.
+//
+// This is what makes schema evolution (store.AddColumn) and this query layer
+// agree with each other. With a hardcoded column list, a column added at
+// runtime is simply absent from `SELECT *` — no error, no warning, a result
+// set that looks complete and is not. That is the same defect as silently
+// truncating a result set, one axis over, and this package refuses that for
+// the same reason: a caller cannot tell an incomplete answer from a complete
+// one, so quietly dropping data turns "the schema changed" into "the wrong
+// answer".
+func loadSchema(ctx context.Context, db *sql.DB, table string) (*tableSchema, error) {
+	// table is not caller input — Execute has already required it to be
+	// "swap_events" — and it is bound as a parameter here regardless, because
+	// this is an ordinary value comparison rather than an identifier being
+	// spliced into the statement's structure.
+	rows, err := db.QueryContext(ctx, `
+		SELECT column_name, data_type, ordinal_position
+		FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = $1
+		ORDER BY ordinal_position
+	`, table)
+	if err != nil {
+		return nil, fmt.Errorf("query: reading the schema of %s: %w", table, err)
+	}
+	defer rows.Close()
+
+	s := &tableSchema{byName: map[string]column{}}
+	for rows.Next() {
+		var c column
+		if err := rows.Scan(&c.name, &c.pgType, &c.position); err != nil {
+			return nil, fmt.Errorf("query: reading the schema of %s: %w", table, err)
+		}
+		// A data_type with no entry in postgresTypes yields colUnsupported,
+		// which is selectable but not comparable.
+		c.typ = postgresTypes[c.pgType]
+		s.columns = append(s.columns, c)
+		s.byName[c.name] = c
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("query: reading the schema of %s: %w", table, err)
+	}
+	if len(s.columns) == 0 {
+		return nil, fmt.Errorf("query: table %s does not exist in the current schema; "+
+			"has the database been migrated? (see migrations/)", table)
+	}
+	return s, nil
+}
 
 // Execute runs a parsed Query against db and returns the matching rows, one
 // map per row keyed by column name.
@@ -128,10 +227,10 @@ var columnList = func() string {
 // a constant string rather than a column. So every identifier in the
 // generated SQL has to be interpolated as text, and the only thing standing
 // between a caller and arbitrary SQL is this function checking each name
-// against swapEventsColumns and emitting the *table's* spelling rather than
-// the caller's. (internal/store's AddColumn documents the same constraint
-// for DDL.) Literal values, by contrast, are always bound — they never reach
-// the statement text.
+// against the table's real columns and emitting the *catalog's* spelling
+// rather than the caller's. (internal/store's AddColumn documents the same
+// constraint for DDL.) Literal values, by contrast, are always bound — they
+// never reach the statement text.
 //
 // The one thing Execute must never do is what the brief did: quietly
 // substitute a default column for an unrecognised one. `WHERE
@@ -142,48 +241,36 @@ func Execute(ctx context.Context, db *sql.DB, q *Query) ([]map[string]interface{
 	if q == nil {
 		return nil, fmt.Errorf("query: no query to execute")
 	}
+	if db == nil {
+		return nil, fmt.Errorf("query: no database to execute against")
+	}
 	if q.Table != "swap_events" {
 		return nil, fmt.Errorf("query: unsupported table %q; this executor only reads swap_events", q.Table)
 	}
 
-	selectList, resultColumns, err := buildSelectList(q.Columns)
+	// `SELECT *` re-reads the catalog rather than trusting the cache. Every
+	// other query names its columns, so a column the cache has not heard of
+	// announces itself as a miss and is re-checked below; `*` names nothing,
+	// so a stale cache there would silently return 17 of 18 columns.
+	schema, err := loadSchemaFor(ctx, db, q)
 	if err != nil {
 		return nil, err
 	}
 
-	// status = 'canonical' is pinned, not optional: everything this package
-	// reads is the winning fork. Orphaned rows are retained by the store
-	// (they are evidence of a reorg, and may be restored if the chain returns
-	// to that fork), but they are not part of the ledger's answer to any
-	// question asked here.
-	where := []string{"status = 'canonical'"}
-	var args []interface{}
-
-	if q.HasAsOf {
-		args = append(args, q.AsOfBlock)
-		where = append(where, fmt.Sprintf("block_number <= $%d", len(args)))
-	}
-
-	for _, f := range q.Filters {
-		clause, arg, err := buildFilter(f, len(args)+1)
-		if err != nil {
-			return nil, err
+	stmt, args, resultColumns, err := plan(q, schema)
+	if errors.Is(err, errUnknownColumn) && !selectsEverything(q.Columns) {
+		// The column may have been added since this process last looked. Read
+		// the catalog again before refusing, so store.AddColumn's work becomes
+		// queryable without a restart.
+		fresh, refreshErr := refreshSchema(ctx, db, q.Table)
+		if refreshErr != nil {
+			return nil, refreshErr
 		}
-		// Exactly one argument per filter, appended exactly once, and the
-		// placeholder index is the position it lands in. The brief appended
-		// each value twice and then indexed len(args)-1, so every filter left
-		// a dangling argument and the counts drifted apart.
-		args = append(args, arg)
-		where = append(where, clause)
+		stmt, args, resultColumns, err = plan(q, fresh)
 	}
-
-	// LIMIT is MaxRows+1 so that "there were more" is observable: at exactly
-	// MaxRows+1 rows we know the cap was exceeded without having to count the
-	// whole table first. The limit is a compile-time constant, not caller
-	// input, so interpolating it introduces nothing.
-	stmt := fmt.Sprintf(
-		"SELECT %s FROM swap_events WHERE %s ORDER BY block_number, log_index LIMIT %d",
-		selectList, strings.Join(where, " AND "), MaxRows+1)
+	if err != nil {
+		return nil, err
+	}
 
 	rows, err := db.QueryContext(ctx, stmt, args...)
 	if err != nil {
@@ -234,29 +321,90 @@ func Execute(ctx context.Context, db *sql.DB, q *Query) ([]map[string]interface{
 	return out, nil
 }
 
-// buildSelectList validates the requested columns and returns the SQL select
-// list plus the column names the result will carry, in order.
+// loadSchemaFor picks between the cached schema and a fresh read; see the
+// comment at the call site for why `*` always re-reads.
+func loadSchemaFor(ctx context.Context, db *sql.DB, q *Query) (*tableSchema, error) {
+	if selectsEverything(q.Columns) {
+		return refreshSchema(ctx, db, q.Table)
+	}
+	return cachedSchema(ctx, db, q.Table)
+}
+
+// selectsEverything reports whether the column list is the lone "*".
+func selectsEverything(cols []string) bool {
+	return len(cols) == 1 && cols[0] == "*"
+}
+
+// plan turns a validated Query into the statement text, its bind arguments,
+// and the column names the result will carry. It is separate from Execute so
+// that a stale-schema retry can simply run it again.
+func plan(q *Query, schema *tableSchema) (stmt string, args []interface{}, resultColumns []string, err error) {
+	selectList, resultColumns, err := buildSelectList(q.Columns, schema)
+	if err != nil {
+		return "", nil, nil, err
+	}
+
+	// status = 'canonical' is pinned, not optional: everything this package
+	// reads is the winning fork. Orphaned rows are retained by the store
+	// (they are evidence of a reorg, and may be restored if the chain returns
+	// to that fork), but they are not part of the ledger's answer to any
+	// question asked here.
+	where := []string{"status = 'canonical'"}
+
+	if q.HasAsOf {
+		args = append(args, q.AsOfBlock)
+		where = append(where, fmt.Sprintf("block_number <= $%d", len(args)))
+	}
+
+	for _, f := range q.Filters {
+		clause, arg, err := buildFilter(f, len(args)+1, schema)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		// Exactly one argument per filter, appended exactly once, and the
+		// placeholder index is the position it lands in. The brief appended
+		// each value twice and then indexed len(args)-1, so every filter left
+		// a dangling argument and the counts drifted apart.
+		args = append(args, arg)
+		where = append(where, clause)
+	}
+
+	// LIMIT is MaxRows+1 so that "there were more" is observable: at exactly
+	// MaxRows+1 rows we know the cap was exceeded without having to count the
+	// whole table first. The limit is a compile-time constant, not caller
+	// input, so interpolating it introduces nothing.
+	stmt = fmt.Sprintf(
+		"SELECT %s FROM swap_events WHERE %s ORDER BY block_number, log_index LIMIT %d",
+		selectList, strings.Join(where, " AND "), MaxRows+1)
+	return stmt, args, resultColumns, nil
+}
+
+// buildSelectList validates the requested columns against the table's real
+// schema and returns the SQL select list plus the column names the result
+// will carry, in order.
 //
 // NUMERIC columns are selected as ::text. amount0, amount1, sqrt_price_x96
 // and liquidity hold raw on-chain integers — sqrt_price_x96 alone can reach
 // 2^160 — which no float64 can represent, and scanning a NUMERIC into an
 // interface{} invites exactly that. Rendering them as text keeps every digit
 // and matches what store.TableAsOfBlock already does.
-func buildSelectList(cols []string) (selectList string, resultColumns []string, err error) {
+func buildSelectList(cols []string, schema *tableSchema) (selectList string, resultColumns []string, err error) {
 	if len(cols) == 0 {
 		return "", nil, fmt.Errorf("query: no columns selected")
 	}
 
-	if len(cols) == 1 && cols[0] == "*" {
-		exprs := make([]string, len(swapEventsSchema))
-		names := make([]string, len(swapEventsSchema))
-		for i, c := range swapEventsSchema {
-			exprs[i] = selectExpr(c.name, c.typ)
+	if selectsEverything(cols) {
+		exprs := make([]string, len(schema.columns))
+		names := make([]string, len(schema.columns))
+		for i, c := range schema.columns {
+			exprs[i] = selectExpr(c)
 			names[i] = c.name
 		}
 		// '*' is expanded here rather than passed through to Postgres so the
-		// NUMERIC-to-text casts apply and the column order is fixed by this
-		// file instead of by the physical table.
+		// NUMERIC-to-text casts apply and the result-map keys are known before
+		// the query runs. The column list comes from the catalog, so a column
+		// added by store.AddColumn appears here without any change to this
+		// file.
 		return strings.Join(exprs, ", "), names, nil
 	}
 
@@ -266,24 +414,25 @@ func buildSelectList(cols []string) (selectList string, resultColumns []string, 
 		if name == "*" {
 			return "", nil, fmt.Errorf("query: '*' cannot be combined with named columns")
 		}
-		typ, ok := swapEventsColumns[name]
+		c, ok := schema.byName[name]
 		if !ok {
-			return "", nil, fmt.Errorf("query: unknown column %q in the SELECT list; swap_events has: %s", name, columnList)
+			return "", nil, fmt.Errorf("query: %w %q in the SELECT list; swap_events has: %s",
+				errUnknownColumn, name, schema.names())
 		}
-		exprs = append(exprs, selectExpr(name, typ))
-		names = append(names, name)
+		exprs = append(exprs, selectExpr(c))
+		names = append(names, c.name)
 	}
 	return strings.Join(exprs, ", "), names, nil
 }
 
 // selectExpr renders one validated column. The name written into the SQL is
-// always the one from swapEventsSchema (see Execute's comment on why the
-// caller's spelling never reaches the statement).
-func selectExpr(name string, typ columnType) string {
-	if typ == colNumeric {
-		return fmt.Sprintf("%s::text AS %s", name, name)
+// always the catalog's (see Execute's comment on why the caller's spelling
+// never reaches the statement).
+func selectExpr(c column) string {
+	if c.typ == colNumeric {
+		return fmt.Sprintf("%s::text AS %s", c.name, c.name)
 	}
-	return name
+	return c.name
 }
 
 // buildFilter turns one Filter into a WHERE clause fragment and the single
@@ -294,10 +443,11 @@ func selectExpr(name string, typ columnType) string {
 // the table: `tx_hash > '0xabc'` is a legitimate text comparison and any
 // block_timestamp comparison is a timestamp one, and both fail outright once
 // the bound value is forced to numeric.
-func buildFilter(f Filter, idx int) (clause string, arg interface{}, err error) {
-	typ, ok := swapEventsColumns[f.Column]
+func buildFilter(f Filter, idx int, schema *tableSchema) (clause string, arg interface{}, err error) {
+	c, ok := schema.byName[f.Column]
 	if !ok {
-		return "", nil, fmt.Errorf("query: unknown column %q in WHERE; swap_events has: %s", f.Column, columnList)
+		return "", nil, fmt.Errorf("query: %w %q in WHERE; swap_events has: %s",
+			errUnknownColumn, f.Column, schema.names())
 	}
 	if f.Column == "status" {
 		// status is the canonicity label, and this executor always pins it to
@@ -316,7 +466,7 @@ func buildFilter(f Filter, idx int) (clause string, arg interface{}, err error) 
 		return "", nil, err
 	}
 
-	switch typ {
+	switch c.typ {
 	case colBigint, colInt:
 		// An integer column compared against a fractional or non-numeric
 		// literal is a mistake worth naming here: left to Postgres it becomes
@@ -326,10 +476,10 @@ func buildFilter(f Filter, idx int) (clause string, arg interface{}, err error) 
 			return "", nil, err
 		}
 		cast := "bigint"
-		if typ == colInt {
+		if c.typ == colInt {
 			cast = "int"
 		}
-		return fmt.Sprintf("%s %s $%d::%s", f.Column, op, idx, cast), f.Value, nil
+		return fmt.Sprintf("%s %s $%d::%s", c.name, op, idx, cast), f.Value, nil
 
 	case colNumeric:
 		if err := requireNumericLiteral(f); err != nil {
@@ -338,33 +488,48 @@ func buildFilter(f Filter, idx int) (clause string, arg interface{}, err error) 
 		// The value is bound as text and cast: NUMERIC values here are far too
 		// large for any Go numeric type to carry safely, so they stay strings
 		// end to end.
-		return fmt.Sprintf("%s %s $%d::numeric", f.Column, op, idx), f.Value, nil
+		return fmt.Sprintf("%s %s $%d::numeric", c.name, op, idx), f.Value, nil
 
 	case colText:
 		if f.Literal != LiteralString {
 			return "", nil, fmt.Errorf(
 				"query: %s is a text column; compare it with a quoted string literal, as in %s %s '%s'",
-				f.Column, f.Column, op, f.Value)
+				c.name, c.name, op, f.Value)
 		}
 		// No cast: the parameter is text and so is the column, which is what
 		// makes ordering comparisons on text work.
-		return fmt.Sprintf("%s %s $%d", f.Column, op, idx), f.Value, nil
+		return fmt.Sprintf("%s %s $%d", c.name, op, idx), f.Value, nil
 
 	case colTimestamp:
 		if f.Literal != LiteralString {
 			return "", nil, fmt.Errorf(
 				"query: %s is a timestamp column; compare it with a quoted timestamp literal, as in %s %s '2024-01-01T00:00:00Z'",
-				f.Column, f.Column, op)
+				c.name, c.name, op)
 		}
-		// $n::text::timestamptz, not $n::timestamptz: the inner cast pins the
-		// parameter's own type to text so the driver encodes a Go string as a
-		// string, and Postgres does the timestamp parsing itself. Casting
-		// straight to timestamptz would have the driver try to encode a Go
-		// string as a timestamp value instead.
-		return fmt.Sprintf("%s %s $%d::text::timestamptz", f.Column, op, idx), f.Value, nil
+		// The inner ::text pins the parameter's own inferred type to text, so
+		// the driver sends the literal as a string and parsing it is
+		// unambiguously Postgres's job. (pgx v5 also handles a plain
+		// $n::timestamptz here — this is not working around a driver failure,
+		// it is keeping the encoding independent of which Go type the driver
+		// decides a timestamp parameter wants.)
+		return fmt.Sprintf("%s %s $%d::text::timestamptz", c.name, op, idx), f.Value, nil
+
+	case colBool:
+		// Bound as a real Go bool rather than as text, so no cast is needed
+		// and the driver encodes exactly what Postgres expects.
+		b, err := parseBoolLiteral(f)
+		if err != nil {
+			return "", nil, err
+		}
+		return fmt.Sprintf("%s %s $%d", c.name, op, idx), b, nil
 	}
 
-	return "", nil, fmt.Errorf("query: column %q has an unhandled type", f.Column)
+	// A column whose Postgres type this layer has no comparison rules for.
+	// Selecting it is still fine — reading a value needs no type knowledge —
+	// so this refuses the filter, not the column.
+	return "", nil, fmt.Errorf(
+		"query: %s has Postgres type %q, which this query layer cannot compare against a literal; "+
+			"it can still be listed in the SELECT list", c.name, c.pgType)
 }
 
 // sqlOperator maps an Op onto its SQL text. It rejects anything outside the
@@ -399,6 +564,24 @@ func requireIntegerLiteral(f Filter) error {
 		return fmt.Errorf("query: %s is an integer column and needs a whole number, got %q", f.Column, f.Value)
 	}
 	return nil
+}
+
+// parseBoolLiteral reads the quoted literal a boolean column is compared
+// against. The grammar has no true/false keywords — inventing them for a
+// column type the base schema does not even have would be grammar for its own
+// sake — so a boolean is written the way Postgres itself accepts it as text:
+// 'true' or 'false'.
+func parseBoolLiteral(f Filter) (bool, error) {
+	if f.Literal == LiteralString {
+		switch strings.ToLower(f.Value) {
+		case "true", "t", "yes", "on":
+			return true, nil
+		case "false", "f", "no", "off":
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("query: %s is a boolean column; compare it with 'true' or 'false', got %q",
+		f.Column, f.Value)
 }
 
 // isNumericLiteral reports whether s is an optional '-' followed by digits,

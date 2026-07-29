@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -556,6 +557,254 @@ func TestExecute_RowCapIsEnforcedRatherThanTruncated(t *testing.T) {
 	var stored int
 	require.NoError(t, db.QueryRowContext(ctx, "SELECT count(*) FROM swap_events").Scan(&stored))
 	assert.Equal(t, MaxRows+1, stored)
+}
+
+// evolutionSchema is the throwaway Postgres schema the schema-evolution test
+// does its DDL in. It is dropped at the end of the test and re-dropped at the
+// start of the next run, so a killed test run cannot leave anything behind.
+const evolutionSchema = "query_evolution_test"
+
+// openEvolutionDB builds a private copy of swap_events in a throwaway schema
+// and returns a pool whose sessions resolve the bare name `swap_events` to
+// that copy rather than to the real table.
+//
+// # Why not the rollback pattern task 8 used
+//
+// internal/store/schema_evolution_test.go keeps the shared database clean by
+// doing its ALTER inside a *sql.Tx and rolling back — Postgres has
+// transactional DDL, so nothing survives. That pattern cannot be used here,
+// and not merely as a matter of taste: Execute takes a *sql.DB, so it runs on
+// whatever connection the pool hands it, and uncommitted DDL is invisible to
+// every other connection (while the ACCESS EXCLUSIVE lock it holds would make
+// any other connection's read of swap_events block until the transaction
+// ended).
+//
+// Pinning the pool to one connection with SetMaxOpenConns(1) and issuing a
+// raw BEGIN does not rescue it either. That was tried and measured: pgx's
+// database/sql driver discards a connection that is returned to the pool
+// while a transaction is open, so the next statement arrives on a *new*
+// backend in autocommit — pg_backend_pid() differs across the BEGIN, and the
+// DDL commits for real. There is no way to hold an open transaction across
+// separate *sql.DB calls.
+//
+// # What this does instead
+//
+// The DDL is real and committed, but it happens to a clone of swap_events
+// living in its own schema, which is dropped afterwards. The real table is
+// never altered, not even transiently — a stronger guarantee than a rollback,
+// which does touch the real table for the duration of the transaction.
+//
+// The search_path is set through the DSN rather than with a SET statement, so
+// it is applied in the startup packet of every connection the pool opens. A
+// SET would be lost the moment database/sql replaced a connection, and losing
+// it would silently redirect this test's ALTER TABLE onto the real
+// swap_events. current_schema() is asserted below rather than assumed, for
+// the same reason.
+func openEvolutionDB(t *testing.T, db *sql.DB) *sql.DB {
+	t.Helper()
+	ctx := context.Background()
+
+	for _, stmt := range []string{
+		fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", evolutionSchema),
+		fmt.Sprintf("CREATE SCHEMA %s", evolutionSchema),
+		// LIKE ... INCLUDING ALL copies the real table's columns, types,
+		// defaults and constraints, so the clone cannot drift from the
+		// migration the way a hand-retyped CREATE TABLE would. (Its id default
+		// still draws from the original sequence, which advances by the few
+		// rows seeded here — the only trace this test leaves anywhere, and an
+		// invisible one, since ids are opaque.)
+		fmt.Sprintf("CREATE TABLE %s.swap_events (LIKE public.swap_events INCLUDING ALL)", evolutionSchema),
+	} {
+		_, err := db.ExecContext(ctx, stmt)
+		require.NoError(t, err, stmt)
+	}
+	t.Cleanup(func() {
+		_, err := db.ExecContext(context.Background(),
+			fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", evolutionSchema))
+		require.NoError(t, err)
+	})
+
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	separator := "?"
+	if strings.Contains(dsn, "?") {
+		separator = "&"
+	}
+	evo, err := sql.Open("pgx", dsn+separator+"search_path="+evolutionSchema)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = evo.Close() })
+
+	var current string
+	require.NoError(t, evo.QueryRowContext(ctx, "SELECT current_schema()").Scan(&current))
+	require.Equal(t, evolutionSchema, current,
+		"this pool must resolve swap_events to the throwaway schema; if it resolves to public, "+
+			"the DDL below would alter the real table")
+	return evo
+}
+
+// forceStaleSchema plants a known-out-of-date schema in the cache, so a test
+// can prove the code recovers from staleness rather than merely never being
+// stale. It reaches into the cache directly because the test lives in the
+// same package; there is no production path that writes an old schema back.
+func forceStaleSchema(t *testing.T, db *sql.DB, stale *tableSchema) {
+	t.Helper()
+	schemaCacheMu.Lock()
+	defer schemaCacheMu.Unlock()
+	schemaCache[db] = stale
+}
+
+// TestExecute_SeesColumnsAddedBySchemaEvolution is the executor's half of the
+// project's schema-evolution capability. store.AddColumn widens swap_events
+// at runtime; if this package worked from a hardcoded column list, `SELECT *`
+// would return 17 of 18 columns afterwards with no error and no warning — a
+// result set that looks complete and is not. That is the same defect as
+// silently truncating a result set, which this package refuses on exactly the
+// same reasoning.
+//
+// Both recovery paths are exercised separately, each from a deliberately
+// stale cache:
+//
+//   - a *named* column the cache has not heard of is a miss, which re-reads
+//     the catalog before refusing the query;
+//   - `SELECT *` names nothing that could miss, so it re-reads
+//     unconditionally.
+//
+// The ALTER TABLE is issued directly rather than through store.AddColumn:
+// internal/query must not import internal/store. What is being tested is that
+// this package tracks the catalog, and the catalog does not care who wrote to
+// it. The types used are the ones AddColumn can create (NUMERIC, BOOLEAN),
+// plus one it cannot (JSONB) to pin the unsupported-type behaviour.
+func TestExecute_SeesColumnsAddedBySchemaEvolution(t *testing.T) {
+	db := openTestDB(t) // holds the cross-package lock for the whole test
+	ctx := context.Background()
+
+	evo := openEvolutionDB(t, db)
+	insertSwap(t, evo, swapRow{block: 100})
+	insertSwap(t, evo, swapRow{block: 101})
+
+	// Warm the cache before the schema changes, and keep the warmed copy: it
+	// is the "stale" picture the recovery paths have to cope with.
+	_, err := Execute(ctx, evo, mustParse(t, `SELECT block_number FROM swap_events`))
+	require.NoError(t, err)
+	stale, err := cachedSchema(ctx, evo, "swap_events")
+	require.NoError(t, err)
+	require.NotContains(t, stale.byName, "usd_value", "the cache must genuinely predate the new column")
+
+	for _, ddl := range []string{
+		"ALTER TABLE swap_events ADD COLUMN usd_value NUMERIC",
+		"ALTER TABLE swap_events ADD COLUMN is_flagged BOOLEAN",
+		"ALTER TABLE swap_events ADD COLUMN payload JSONB",
+	} {
+		_, err = evo.ExecContext(ctx, ddl)
+		require.NoError(t, err, ddl)
+	}
+	// Append a row carrying the new columns rather than back-filling the old
+	// ones: swap_events is append-only apart from confidence and status.
+	_, err = evo.ExecContext(ctx, `
+		INSERT INTO swap_events
+		  (block_number, block_hash, parent_hash, log_index, tx_hash, pool_address,
+		   sender, amount0, amount1, sqrt_price_x96, tick, liquidity, block_timestamp,
+		   usd_value, is_flagged, payload)
+		VALUES (102, '0xblock102-canonical', '0xblock101', 0, '0xtx102', '0xpool', '0xsender',
+		        100, -100, 1, 0, 1000, now(), 5000, true, '{"note":"evolved"}'::jsonb)
+	`)
+	require.NoError(t, err)
+
+	t.Run("a named column and a filter on it recover from a stale cache", func(t *testing.T) {
+		forceStaleSchema(t, evo, stale)
+
+		rows, err := Execute(ctx, evo, mustParse(t,
+			`SELECT block_number, usd_value FROM swap_events WHERE usd_value > 1000`))
+		require.NoError(t, err, "a column added at runtime must be selectable and filterable without a restart")
+		require.Len(t, rows, 1, "only the appended row has a usd_value; NULL does not satisfy > 1000")
+		assert.Equal(t, "102", fmt.Sprintf("%v", rows[0]["block_number"]))
+		assert.Equal(t, "5000", fmt.Sprintf("%v", rows[0]["usd_value"]))
+	})
+
+	t.Run("SELECT * refuses to drop the new columns", func(t *testing.T) {
+		forceStaleSchema(t, evo, stale)
+
+		rows, err := Execute(ctx, evo, mustParse(t, `SELECT * FROM swap_events`))
+		require.NoError(t, err)
+		require.Len(t, rows, 3)
+		for _, col := range []string{"usd_value", "is_flagged", "payload"} {
+			assert.Containsf(t, rows[0], col,
+				"SELECT * must not silently omit %q just because the schema changed after the cache was filled", col)
+		}
+		assert.Equal(t, "5000", fmt.Sprintf("%v", rows[2]["usd_value"]))
+		assert.Nil(t, rows[0]["usd_value"], "rows appended before the column exists carry NULL")
+	})
+
+	t.Run("a boolean column added at runtime is filterable", func(t *testing.T) {
+		forceStaleSchema(t, evo, stale)
+
+		rows, err := Execute(ctx, evo, mustParse(t,
+			`SELECT block_number FROM swap_events WHERE is_flagged = 'true'`))
+		require.NoError(t, err)
+		assert.Equal(t, []string{"102"}, blockNumbersOf(t, rows))
+
+		// The grammar has no true/false keywords, so the quoted form above is
+		// the only one; a bare number is refused before any SQL is built.
+		_, err = Execute(ctx, evo, mustParse(t,
+			`SELECT block_number FROM swap_events WHERE is_flagged = 1`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is_flagged")
+		assert.Contains(t, err.Error(), "'true'")
+	})
+
+	t.Run("a column whose type has no comparison rules is selectable but not filterable", func(t *testing.T) {
+		forceStaleSchema(t, evo, stale)
+
+		rows, err := Execute(ctx, evo, mustParse(t, `SELECT block_number, payload FROM swap_events`))
+		require.NoError(t, err, "reading a value needs no type knowledge, so it must still be selectable")
+		require.Len(t, rows, 3)
+
+		_, err = Execute(ctx, evo, mustParse(t,
+			`SELECT block_number FROM swap_events WHERE payload = 'x'`))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "payload")
+		assert.Contains(t, err.Error(), "jsonb", "the message must name the type it cannot compare")
+	})
+
+	t.Run("a genuinely unknown column is still an error after the refresh", func(t *testing.T) {
+		forceStaleSchema(t, evo, stale)
+
+		_, err := Execute(ctx, evo, mustParse(t,
+			`SELECT block_number FROM swap_events WHERE still_not_a_column = 1`))
+		require.Error(t, err, "re-reading the catalog must not turn an unknown column into a pass")
+		assert.Contains(t, err.Error(), "still_not_a_column")
+	})
+
+	// The catalog is followed back down as well as up: drop the column again
+	// and the executor must stop offering it rather than serving a name that
+	// no longer exists.
+	_, err = evo.ExecContext(ctx, "ALTER TABLE swap_events DROP COLUMN usd_value")
+	require.NoError(t, err)
+
+	_, err = Execute(ctx, evo, mustParse(t, `SELECT usd_value FROM swap_events`))
+	require.Error(t, err, "once the column is gone the executor must stop offering it")
+	assert.Contains(t, err.Error(), "usd_value")
+
+	rows, err := Execute(ctx, evo, mustParse(t, `SELECT * FROM swap_events`))
+	require.NoError(t, err)
+	require.NotEmpty(t, rows)
+	assert.NotContains(t, rows[0], "usd_value", "SELECT * must follow the catalog back down too")
+
+	// Nothing above touched the real table. This is the assertion that makes
+	// the whole throwaway-schema apparatus worth it.
+	var lingering int
+	require.NoError(t, db.QueryRowContext(ctx, `
+		SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'swap_events'
+		  AND column_name IN ('usd_value', 'is_flagged', 'payload')
+	`).Scan(&lingering))
+	assert.Zero(t, lingering, "the real swap_events must be exactly as it was before this test ran")
+
+	var realColumns int
+	require.NoError(t, db.QueryRowContext(ctx, `
+		SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'swap_events'
+	`).Scan(&realColumns))
+	assert.Equal(t, 17, realColumns, "the real swap_events still has exactly the 17 columns the migrations define")
 }
 
 // TestExecute_NarrowingUnderTheCapStillWorks makes the cap's error
