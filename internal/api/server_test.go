@@ -1,8 +1,10 @@
 package api
 
 import (
+	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -43,4 +45,46 @@ func TestWrongMethod_Returns405(t *testing.T) {
 	s := NewServer(nil, nil)
 	rec := doRequest(s, http.MethodPost, "/events", nil)
 	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+}
+
+// TestServe_CleanShutdownReturnsNil is the direct test for defect 6: a
+// cancelled context must make Serve return nil, not the
+// http.ErrServerClosed that http.Server.ListenAndServe always returns
+// after Shutdown -- which the brief this package replaces propagated as a
+// fatal error via log.Fatal(srv.Serve(...)), turning every clean SIGTERM
+// into a logged crash and a non-zero exit.
+//
+// ":0" asks the OS for an ephemeral port so this test cannot collide with
+// anything else bound to a fixed port, on this machine or in a parallel
+// test run.
+func TestServe_CleanShutdownReturnsNil(t *testing.T) {
+	s := NewServer(nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.Serve(ctx, ":0") }()
+
+	// Give ListenAndServe a moment to actually start listening before
+	// asking it to stop -- cancelling immediately would race Serve's own
+	// two-branch select (the errCh-from-ListenAndServe branch versus the
+	// ctx.Done() branch) and could exercise the wrong path.
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		assert.NoError(t, err, "a clean shutdown must never be reported as an error")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return within shutdownTimeout + slack after ctx was cancelled")
+	}
+}
+
+// TestServe_BindFailureReturnsError proves the other half of Serve's
+// error handling still works: a genuine failure to bind (as opposed to a
+// requested shutdown) must be reported as an error, not swallowed the
+// way a post-Shutdown ErrServerClosed is.
+func TestServe_BindFailureReturnsError(t *testing.T) {
+	s := NewServer(nil, nil)
+	err := s.Serve(context.Background(), "this-is-not-a-valid-address")
+	require.Error(t, err)
 }
