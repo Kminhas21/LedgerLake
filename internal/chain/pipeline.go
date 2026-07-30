@@ -14,6 +14,7 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 
 	"miniedge/blockchain/internal/store"
+	"miniedge/blockchain/internal/views"
 )
 
 // ErrPipelineHalted wraps every error a halted Pipeline returns, so a
@@ -230,10 +231,23 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 			if _, err := store.RecordCommit(ctx, tx, "swap_events", "rollback", &from, &to, n, nil); err != nil {
 				return err
 			}
+			// The rollback above only tells the ledger what is no longer
+			// true; every view window computed from the range it just
+			// orphaned is now equally stale and has to be discarded rather
+			// than served, or a query layer would keep answering with
+			// numbers derived from an abandoned fork with nothing to signal
+			// it. This runs after MarkOrphaned and in the same transaction:
+			// see InvalidateAllOverlapping's doc comment in internal/views
+			// for why the ordering doesn't change correctness here, and why
+			// atomicity with the orphaning does.
+			invalidated, err := views.InvalidateAllOverlapping(ctx, tx, from, to)
+			if err != nil {
+				return err
+			}
 			p.logger.Warn("reorg detected",
 				"old_tip", ev.OldTip, "new_tip", ev.NewTip,
 				"common_ancestor", ev.CommonAncestor, "depth", ev.Depth,
-				"orphaned_rows", n)
+				"orphaned_rows", n, "invalidated_view_windows", invalidated)
 		}
 
 		if err := store.AppendBlock(ctx, tx, toStoreBlock(b)); err != nil {
@@ -420,6 +434,7 @@ func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
 	var hash string
 	var window []store.Block
 	discardedFrom, discardedTo, discardedRows := uint64(0), uint64(0), 0
+	discardedWindows := 0
 
 	err := p.store.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
@@ -456,6 +471,17 @@ func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
 				&discardedFrom, &discardedTo, discardedRows, nil); err != nil {
 				return err
 			}
+			// Same reasoning as the reorg path in OnBlock: everything just
+			// discarded above the resume point is unverifiable history, so
+			// any view window computed from it is unverifiable too. Without
+			// this, a crash that lands between a discard committing and a
+			// view refresh noticing would leave view_output quietly serving
+			// numbers derived from a range this store no longer even claims
+			// happened.
+			discardedWindows, err = views.InvalidateAllOverlapping(ctx, tx, discardedFrom, discardedTo)
+			if err != nil {
+				return err
+			}
 		}
 
 		// maxLookback+1 entries so a fork whose common ancestor sits
@@ -485,7 +511,8 @@ func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
 	}
 	if discardedTo > 0 {
 		p.logger.Warn("discarded unverifiable history above the resume point",
-			"from", discardedFrom, "to", discardedTo, "orphaned_rows", discardedRows)
+			"from", discardedFrom, "to", discardedTo, "orphaned_rows", discardedRows,
+			"invalidated_view_windows", discardedWindows)
 	}
 
 	for i := range window {

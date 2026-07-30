@@ -227,7 +227,12 @@ func newTestPipeline(t *testing.T, lookback int) (*Pipeline, *fakeFetcher, *stor
 	require.NoError(t, err)
 	t.Cleanup(release)
 
-	_, err = s.DB.ExecContext(ctx, "TRUNCATE swap_events, commit_log, blocks RESTART IDENTITY")
+	// view_output is truncated alongside the rest: TestPipeline_ReorgInvalidatesViewOutput
+	// below seeds it directly (this package must not import internal/views'
+	// test helpers, mirroring the independence internal/views itself
+	// maintains from internal/store), and every other test in this file
+	// benefits from starting with the same clean slate.
+	_, err = s.DB.ExecContext(ctx, "TRUNCATE swap_events, commit_log, blocks, view_output RESTART IDENTITY")
 	require.NoError(t, err)
 
 	f := newFakeFetcher()
@@ -430,6 +435,65 @@ func TestPipeline_HandlesReorg(t *testing.T) {
 		"SELECT count(*) FROM swap_events WHERE status = 'canonical' AND block_number IN (4, 5)"))
 	assert.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
 		"one reorg, one rollback version — re-ingestion must not add another")
+}
+
+// insertViewOutputRow seeds one view_output row directly with plain SQL,
+// mirroring insertSwap's own reasoning: internal/chain must not import
+// internal/views' test helpers just to seed a table, and view_output has no
+// foreign key into materialized_views (see migrations/004_views.up.sql), so
+// a bare INSERT is all seeding it ever needs.
+func insertViewOutputRow(t *testing.T, s *store.Store, viewName string, windowStart, windowEnd time.Time) {
+	t.Helper()
+	_, err := s.DB.ExecContext(context.Background(), `
+		INSERT INTO view_output (view_name, version, window_start, window_end, value)
+		VALUES ($1, 1, $2, $3, 0)
+	`, viewName, windowStart, windowEnd)
+	require.NoError(t, err)
+}
+
+// TestPipeline_ReorgInvalidatesViewOutput is the test this task exists for:
+// it proves the *wiring*, not just the views.InvalidateAllOverlapping
+// primitive views' own package tests already cover in isolation. A reorg
+// through the pipeline must leave view_output windows computed from the
+// orphaned block range gone, committed atomically with the orphaned swap
+// rows themselves — not merely deletable by some later, separate call.
+//
+// If InvalidateAllOverlapping were never wired into OnBlock's transaction,
+// this test is the one that would catch it: the primitive's own tests pass
+// regardless, because they call it directly.
+func TestPipeline_ReorgInvalidatesViewOutput(t *testing.T) {
+	p, fetcher, s := newTestPipeline(t, 64)
+
+	for n := uint64(1); n <= 5; n++ {
+		require.NoError(t, feed(t, p, pipelineBlock(n)))
+	}
+
+	// A window computed from the swaps at blocks 4 and 5 -- exactly the
+	// range the fork below orphans -- and a control window computed from
+	// block 1, which this reorg never touches.
+	staleStart, staleEnd := pipelineBlock(4).Timestamp, pipelineBlock(5).Timestamp
+	insertViewOutputRow(t, s, "rolling_volume", staleStart, staleEnd)
+	liveTS := pipelineBlock(1).Timestamp
+	insertViewOutputRow(t, s, "rolling_volume", liveTS, liveTS)
+
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fetcher.add(fork4)
+
+	require.NoError(t, feed(t, p, fork5))
+
+	// The orphaning and the invalidation it drives are both visible here,
+	// in the same committed state -- proving they landed in the one
+	// transaction OnBlock opens, not two separate writes a crash could
+	// split apart.
+	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'orphaned'"))
+	assert.Equal(t, 0, countRows(t, s,
+		"SELECT count(*) FROM view_output WHERE view_name = 'rolling_volume' AND window_start = $1 AND window_end = $2",
+		staleStart, staleEnd),
+		"the window computed from the orphaned range must be gone")
+	assert.Equal(t, 1, countRows(t, s,
+		"SELECT count(*) FROM view_output WHERE view_name = 'rolling_volume' AND window_start = $1", liveTS),
+		"a window outside the reorged range must survive")
 }
 
 // TestPipeline_ChainGapIsAdvisory proves ErrChainGap does not stop
@@ -751,6 +815,47 @@ func TestPipeline_ResumePointIsNotTheMaximumHeight(t *testing.T) {
 		  WHERE operation = 'rollback' ORDER BY version_id DESC LIMIT 1`).Scan(&start, &end))
 	assert.Equal(t, 4, start, "the discarded range begins just above the resume point")
 	assert.Equal(t, 5, end)
+}
+
+// TestPipeline_ResumeDiscardInvalidatesViewOutput is
+// TestPipeline_ResumePointIsNotTheMaximumHeight's setup, plus the second
+// wiring point this task adds: Resume's discard of unverifiable history
+// above the resume point must invalidate any view_output window computed
+// from what it discards, in the same transaction as the discard itself.
+//
+// Without this, a crash between a discard committing and some future
+// refresh pass noticing would leave view_output serving numbers derived
+// from a range this store no longer even claims happened -- worse than the
+// reorg case, because nothing durable (no ReorgEvent, no observer callback)
+// ever announces that this range was discarded.
+func TestPipeline_ResumeDiscardInvalidatesViewOutput(t *testing.T) {
+	p, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+
+	for n := uint64(1); n <= 5; n++ {
+		require.NoError(t, feed(t, p, pipelineBlock(n)))
+	}
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fetcher.add(fork4)
+	require.NoError(t, p.OnBlock(ctx, fork5, []Log{swapLogFor(fork5, 0)}))
+
+	// A window computed from fork5's swap -- still canonical at this point,
+	// sitting above the hole the reorg's rollback left at height 4 -- is
+	// exactly what Resume's discard is about to orphan.
+	fork5TS := fork5.Timestamp
+	insertViewOutputRow(t, s, "rolling_volume", fork5TS, fork5TS)
+
+	restarted := NewPipeline(s, NewReorgDetector(fetcher, 64), testLogger())
+	n, hash, err := restarted.Resume(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(3), n)
+	assert.Equal(t, canonicalHash(3), hash)
+
+	assert.Equal(t, "orphaned", swapStatusFor(t, s, fork5.Hash), "the discard itself must still have happened")
+	assert.Equal(t, 0, countRows(t, s,
+		"SELECT count(*) FROM view_output WHERE view_name = 'rolling_volume' AND window_start = $1", fork5TS),
+		"the window computed from fork5's now-discarded swap must be gone")
 }
 
 // TestPipeline_ResumeOnEmptyStore proves a first-ever start is a normal
