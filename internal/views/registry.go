@@ -5,17 +5,22 @@
 //
 // # Scope boundary
 //
-// This package owns two things: registering a definition (Register) and
-// recording a rollout decision as a validated write (Promote, Rollback). It
-// does not implement the canary/promote/rollback *state machine* -- which
-// transitions are legal, whether rollout_pct may move down as well as up,
-// whether a 'rolled_back' version can return to 'live', and so on. Promote
-// and Rollback here are thin writers: they check the inputs are
-// well-formed and that the row they target exists, then write. Deciding
-// *when* it is correct to call them, and enforcing the sequence of calls
-// across a rollout, is a later task's job. Building that here would be
-// scope creep this package's tests do not exercise and this task's brief
-// does not ask for.
+// This package owns materialized_views: it is the only package that reads
+// or writes that table (internal/control, which owns the rollout *state
+// machine*, calls into CurrentStatus/CASStatus below rather than issuing
+// its own SQL against it). What lives here is registering a definition
+// (Register) and reading/writing a rollout decision as a validated,
+// compare-and-swap write (Promote, Rollback, CASStatus). Promote and
+// Rollback are thin writers: they check the inputs are well-formed and
+// that the row they target exists, then write.
+//
+// Deciding *whether* a given transition is legal -- can a 'rolled_back'
+// version return to 'live', can 'canary' roll back directly without ever
+// being promoted, and so on -- is internal/control's job, not this
+// package's. See status.go's CurrentStatus/CASStatus, which split "read
+// the row" and "write it atomically" apart from "is this move allowed"
+// specifically so control can own the latter without this package growing
+// a second, competing notion of legality.
 package views
 
 import (
@@ -102,31 +107,36 @@ func Register(ctx context.Context, tx *sql.Tx, d Definition) (int, error) {
 		INSERT INTO materialized_views (view_name, version, definition_hash, definition, status, rollout_pct)
 		VALUES ($1,
 		        COALESCE((SELECT MAX(version) + 1 FROM materialized_views WHERE view_name = $1), 1),
-		        $2, $3::jsonb, 'canary', $4)
+		        $2, $3::jsonb, $5, $4)
 		RETURNING version
-	`, d.ViewName, hash, body, initialRolloutPct).Scan(&version)
+	`, d.ViewName, hash, body, initialRolloutPct, string(StatusCanary)).Scan(&version)
 	if err != nil {
 		return 0, fmt.Errorf("views: register %s: %w", d.ViewName, err)
 	}
 	return version, nil
 }
 
-// Rollout status bands. Promote derives one of the first three from the
-// percentage it is given; 'rolled_back' is never set by Promote -- only
-// Rollback sets it.
+// Rollout status bands. StatusForPct (status.go) derives one of the first
+// three from a percentage; 'rolled_back' has no band -- it is never
+// reached by percentage alone, only by an explicit Rollback.
 //
-//   - [0, canaryMaxPct]: 'canary'. initialRolloutPct (10) lands exactly on
+//   - [0, CanaryMaxPct]: 'canary'. initialRolloutPct (10) lands exactly on
 //     this band's upper edge, so registering a view and then calling
 //     Promote(..., 10) leaves it at 'canary' -- that is deliberate, not an
 //     off-by-one. 10% is the canary sampling rate a fresh registration
 //     already starts at; restating the same number is not a promotion and
 //     should not read as one.
-//   - (canaryMaxPct, liveMinPct): 'promoting'. More traffic than a sample,
+//   - (CanaryMaxPct, LiveMinPct): 'promoting'. More traffic than a sample,
 //     less than all of it.
-//   - [liveMinPct, 100]: 'live'. Fully rolled out.
+//   - [LiveMinPct, 100]: 'live'. Fully rolled out.
+//
+// Exported so internal/control can derive a target status from a
+// percentage the same way this package does, instead of maintaining a
+// second copy of these thresholds that could drift out of sync with this
+// one -- see status.go's StatusForPct.
 const (
-	canaryMaxPct = initialRolloutPct // <= this: 'canary'
-	liveMinPct   = 100               // >= this: 'live'; between the two: 'promoting'
+	CanaryMaxPct = initialRolloutPct // <= this: 'canary'
+	LiveMinPct   = 100               // >= this: 'live'; between the two: 'promoting'
 )
 
 // Promote sets a view version's rollout percentage and derives its status
@@ -145,19 +155,13 @@ func Promote(ctx context.Context, tx *sql.Tx, viewName string, version, pct int)
 			viewName, version, pct)
 	}
 
-	status := "canary"
-	switch {
-	case pct >= liveMinPct:
-		status = "live"
-	case pct > canaryMaxPct:
-		status = "promoting"
-	}
+	status := StatusForPct(pct)
 
 	res, err := tx.ExecContext(ctx, `
 		UPDATE materialized_views
 		SET rollout_pct = $1, status = $2, promoted_at = now()
 		WHERE view_name = $3 AND version = $4
-	`, pct, status, viewName, version)
+	`, pct, string(status), viewName, version)
 	if err != nil {
 		return fmt.Errorf("views: promote %s v%d: %w", viewName, version, err)
 	}
@@ -174,9 +178,9 @@ func Promote(ctx context.Context, tx *sql.Tx, viewName string, version, pct int)
 func Rollback(ctx context.Context, tx *sql.Tx, viewName string, version int, reason string) error {
 	res, err := tx.ExecContext(ctx, `
 		UPDATE materialized_views
-		SET status = 'rolled_back', rollback_reason = $1
-		WHERE view_name = $2 AND version = $3
-	`, reason, viewName, version)
+		SET status = $1, rollback_reason = $2
+		WHERE view_name = $3 AND version = $4
+	`, string(StatusRolledBack), reason, viewName, version)
 	if err != nil {
 		return fmt.Errorf("views: rollback %s v%d: %w", viewName, version, err)
 	}
