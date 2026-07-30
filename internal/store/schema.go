@@ -62,6 +62,29 @@ var schemaRequirements = []schemaRequirement{
 			return err
 		},
 	},
+	{
+		// materialized_views and view_output were deliberately left out of
+		// this list when migration 004 was written: at that point only
+		// internal/views read or wrote them, and internal/views' own tests
+		// open the database directly, so nothing that ran VerifySchema
+		// depended on 004 yet. cmd/api (Task 13) changes that — every
+		// /views, /views/{name}/promote and /views/{name}/rollback request
+		// touches these tables through internal/control and internal/views
+		// — so this build now has the same startup-time stake in them that
+		// it has always had in 001-003: without this entry, a database
+		// migrated only through 003 lets cmd/api start and serve /events
+		// and /query successfully, and only fails, confusingly, the moment
+		// something calls /views — "relation \"materialized_views\" does
+		// not exist" from deep inside a driver error, naming nothing an
+		// operator could act on. That is exactly the failure mode this
+		// function exists to turn into a startup-time refusal naming the
+		// migration to run; see this function's own doc comment.
+		migration: "004_views.up.sql",
+		needs:     "the materialized_views and view_output tables",
+		probe: func(ctx context.Context, tx *sql.Tx) error {
+			return tablesExist(ctx, tx, "materialized_views", "view_output")
+		},
+	},
 }
 
 // VerifySchema checks that the database supports everything this build

@@ -261,8 +261,13 @@ func Transition(from, to views.Status, pct int) error {
 // is unconditional and terminal, not a smaller step.
 func Promote(ctx context.Context, tx *sql.Tx, viewName string, version int, pct int) error {
 	if pct < 0 || pct > 100 {
-		return fmt.Errorf("control: promote %s v%d: rollout percentage %d is out of range [0,100]",
-			viewName, version, pct)
+		// Wrapped in ErrIllegalTransition like every other refusal this
+		// function makes: an out-of-range percentage is exactly as much "not
+		// a legal move" as a graph edge that doesn't exist, and a caller
+		// (internal/api's HTTP handlers) needs errors.Is to find that out
+		// without string-matching every message this function can return.
+		return fmt.Errorf("control: promote %s v%d: rollout percentage %d is out of range [0,100]: %w",
+			viewName, version, pct, ErrIllegalTransition)
 	}
 
 	from, curPct, err := views.CurrentStatus(ctx, tx, viewName, version)
@@ -270,8 +275,12 @@ func Promote(ctx context.Context, tx *sql.Tx, viewName string, version int, pct 
 		return fmt.Errorf("control: promote %s v%d: %w", viewName, version, err)
 	}
 	if pct <= curPct {
-		return fmt.Errorf("control: promote %s v%d: rollout percentage must increase (currently %d%%, requested %d%%)",
-			viewName, version, curPct, pct)
+		// Same reasoning as the range check above: "percentage moves forward
+		// only" is this function's own transition rule (see its doc
+		// comment), not a database failure, so it belongs behind the same
+		// sentinel Transition's graph-legality and band checks use.
+		return fmt.Errorf("control: promote %s v%d: rollout percentage must increase (currently %d%%, requested %d%%): %w",
+			viewName, version, curPct, pct, ErrIllegalTransition)
 	}
 
 	to := views.StatusForPct(pct)

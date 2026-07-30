@@ -38,6 +38,26 @@ var ErrTooManyRows = errors.New("query: result set exceeds the row cap")
 // wrapped message, which names the column and lists the real ones.
 var errUnknownColumn = errors.New("unknown column")
 
+// ErrInvalidQuery marks a failure caused by the *Query* itself — an
+// unsupported table, a column swap_events does not have, a WHERE clause
+// comparing the wrong kind of literal against a column's type, and so on —
+// as distinct from a failure talking to the database (a dropped connection,
+// swap_events itself missing, a scan error). Every such validation error
+// plan() produces is wrapped in this sentinel.
+//
+// It exists for the HTTP layer built on top of this package
+// (internal/api/query_handler.go): that layer has to answer "is this a 400
+// whose message is safe to show the caller, or a 500 whose real cause must
+// stay server-side" for whatever Execute hands back, and internal/query's
+// own error messages are deliberately good enough to show ("unknown column
+// X", "status cannot be filtered") — see this package's doc comment on why
+// the messages are written the way they are. Without a sentinel the only
+// way to tell the two apart from outside this package would be matching on
+// message text, which silently breaks the moment a message here is
+// reworded. ErrTooManyRows is already this package's other sentinel in the
+// same spirit; this one covers everything plan() itself can refuse.
+var ErrInvalidQuery = errors.New("query: invalid query")
+
 // columnType is how a column behaves in a comparison. It is coarser than the
 // SQL type on purpose: what the executor needs to decide is which cast (if
 // any) to put on the bound parameter and which literals are acceptable, and
@@ -245,7 +265,7 @@ func Execute(ctx context.Context, db *sql.DB, q *Query) ([]map[string]interface{
 		return nil, fmt.Errorf("query: no database to execute against")
 	}
 	if q.Table != "swap_events" {
-		return nil, fmt.Errorf("query: unsupported table %q; this executor only reads swap_events", q.Table)
+		return nil, fmt.Errorf("%w: unsupported table %q; this executor only reads swap_events", ErrInvalidQuery, q.Table)
 	}
 
 	// `SELECT *` re-reads the catalog rather than trusting the cache. Every
@@ -341,7 +361,12 @@ func selectsEverything(cols []string) bool {
 func plan(q *Query, schema *tableSchema) (stmt string, args []interface{}, resultColumns []string, err error) {
 	selectList, resultColumns, err := buildSelectList(q.Columns, schema)
 	if err != nil {
-		return "", nil, nil, err
+		// Wrapped here, in the one place both buildSelectList's error paths
+		// funnel through, rather than at each of its return statements — see
+		// ErrInvalidQuery's doc comment. errors.Is(err, errUnknownColumn)
+		// still finds errUnknownColumn through this extra layer: multiple
+		// %w verbs in one fmt.Errorf chain into a tree Is walks completely.
+		return "", nil, nil, fmt.Errorf("%w: %w", ErrInvalidQuery, err)
 	}
 
 	// status = 'canonical' is pinned, not optional: everything this package
@@ -359,7 +384,7 @@ func plan(q *Query, schema *tableSchema) (stmt string, args []interface{}, resul
 	for _, f := range q.Filters {
 		clause, arg, err := buildFilter(f, len(args)+1, schema)
 		if err != nil {
-			return "", nil, nil, err
+			return "", nil, nil, fmt.Errorf("%w: %w", ErrInvalidQuery, err)
 		}
 		// Exactly one argument per filter, appended exactly once, and the
 		// placeholder index is the position it lands in. The brief appended

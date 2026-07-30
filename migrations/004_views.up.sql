@@ -13,12 +13,22 @@
 -- writes to view_output yet, and no refresh job exists. The
 -- canary/promote/rollback *state machine* -- which transitions are legal,
 -- whether rollout_pct may move down, whether 'rolled_back' can return to
--- 'live' -- is explicitly out of scope for this migration and for
--- internal/views; see that package's doc comment. materialized_views and
--- view_output are not yet a dependency of the indexer (cmd/indexer) -- only
--- a future HTTP query layer reads them -- so store.VerifySchema does not
--- gate startup on this migration. See internal/store/schema.go's comment
--- above schemaRequirements, and this task's report, for the reasoning.
+-- 'live' -- was explicitly out of scope for this migration and for
+-- internal/views at the time it was written; that state machine now lives
+-- in internal/control (Task 12) -- see that package's doc comment.
+--
+-- materialized_views and view_output were not yet a dependency of any
+-- shipped binary when this migration was written -- cmd/indexer never
+-- touches them, and internal/views' own tests open the database directly
+-- -- so store.VerifySchema did not gate startup on this migration at
+-- first. That changed with cmd/api (Task 13): the /views,
+-- .../promote and .../rollback endpoints depend on these tables at
+-- request time, so store.VerifySchema now checks for them too (see the
+-- entry for "004_views.up.sql" in internal/store/schema.go's
+-- schemaRequirements) -- the same startup-time refusal 001-003 already
+-- get, rather than a confusing mid-request "relation does not exist"
+-- the first time someone calls a /views endpoint against an unmigrated
+-- database.
 --
 -- CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS make this
 -- re-runnable, the same idempotency 003 established for its ALTERs.

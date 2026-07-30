@@ -120,6 +120,31 @@ func TestVerifySchema_ReportsTheEarliestMissingMigration(t *testing.T) {
 		"the first gap is the one to report")
 }
 
+// TestVerifySchema_RefusesADatabaseMissingMigration004 is the direct test
+// for the gap Task 13 closes: a database built through 003 alone (the
+// shape every earlier task's tests run against, since none of them touch
+// materialized_views or view_output) must fail VerifySchema naming 004,
+// not start cleanly and only fail later, mid-request, inside cmd/api.
+func TestVerifySchema_RefusesADatabaseMissingMigration004(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	_, err := s.DB.ExecContext(ctx, "ALTER TABLE materialized_views RENAME TO materialized_views_hidden")
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := s.DB.ExecContext(context.Background(),
+			"ALTER TABLE IF EXISTS materialized_views_hidden RENAME TO materialized_views")
+		require.NoError(t, err)
+	})
+
+	err = VerifySchema(ctx, s.DB)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrSchemaOutOfDate)
+	assert.Contains(t, err.Error(), "004_views.up.sql")
+	assert.NotContains(t, err.Error(), "001_init.up.sql",
+		"001-003 are satisfied here; only the 004 gap should be reported")
+}
+
 // narrowCommitLogOperation and widenCommitLogOperation move
 // commit_log.operation between its pre-003 and post-003 shapes, mirroring
 // the two migration files.
