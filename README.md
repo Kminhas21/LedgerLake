@@ -32,6 +32,7 @@ it reaches the migration you actually need.
 
 ```bash
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/003_commit_log_restore.up.sql
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/004_views.up.sql
 ```
 
 **`-v ON_ERROR_STOP=1` is not optional.** Without it psql exits 0 even when
@@ -42,9 +43,18 @@ There is no migration runner and no `schema_migrations` table yet, so
 nothing records which migrations a database has. The startup check is what
 tells you; applying them is manual.
 
-Migration `003` is wrapped in `BEGIN`/`COMMIT`, verifies its own
-postcondition, and is safe to re-run. `001` and `002` are neither
-transactional nor re-runnable.
+Migrations `003` and `004` are each wrapped in `BEGIN`/`COMMIT`, verify
+their own postcondition, and are safe to re-run. `001` and `002` are
+neither transactional nor re-runnable.
+
+`004` adds `materialized_views` and `view_output` — the registry and
+computed output for the derived read models in `internal/views` (rolling
+volume, spot price, 1-minute OHLC). Unlike `003`, `004` is **not** in
+`store.VerifySchema`'s startup check: `cmd/indexer` never reads or writes
+either table, only a future HTTP query layer will, so gating indexer
+startup on it would refuse a perfectly healthy indexing setup over tables
+it has no use for. See `migrations/004_views.up.sql` and this task's report
+for the reasoning.
 
 The indexer verifies at startup that the schema supports what the build
 needs and refuses to run otherwise, naming the migration to apply:
