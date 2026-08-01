@@ -11,6 +11,11 @@
 //	DATABASE_URL   Postgres DSN (required)
 //	HTTP_ADDR      address to listen on (default ":8080")
 //
+// GET /metrics is served on that same address and port — this binary has
+// no separate metrics listener the way cmd/indexer does, because it
+// already runs an HTTP server with a router metrics can be one more route
+// on.
+//
 // This binary depends on migration 004 (materialized_views, view_output)
 // in addition to everything cmd/indexer needs, because /views and its
 // promote/rollback endpoints read and write those tables. store.VerifySchema
@@ -29,6 +34,7 @@ import (
 	"syscall"
 
 	"miniedge/blockchain/internal/api"
+	"miniedge/blockchain/internal/metrics"
 	"miniedge/blockchain/internal/store"
 )
 
@@ -67,6 +73,13 @@ func run(logger *slog.Logger) error {
 	// refusal cmd/indexer has always had for 001-003, extended to cover
 	// 004 now that this binary depends on it too.
 	if err := store.VerifySchema(ctx, s.DB); err != nil {
+		return err
+	}
+
+	// Registered here, not at package init: commit_log_size needs a live
+	// *sql.DB to query, which does not exist until store.Open above has
+	// returned — see metrics.RegisterCommitLogSize's own doc comment.
+	if err := metrics.RegisterCommitLogSize(api.DefaultMetricsRegistry, s.DB); err != nil {
 		return err
 	}
 

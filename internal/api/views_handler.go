@@ -198,6 +198,15 @@ func (s *Server) PromoteView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Recorded only now the transaction has committed -- a promote whose
+	// commit fails above returns before reaching this line, so the gauge
+	// can never claim a percentage the database does not actually hold.
+	// See RollbackView's matching DeleteLabelValues for the other half of
+	// this series' lifecycle.
+	if s.Metrics != nil {
+		s.Metrics.ViewRolloutPct.WithLabelValues(name, strconv.Itoa(req.Version)).Set(float64(req.RolloutPct))
+	}
+
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{
 		"view_name":   name,
 		"version":     req.Version,
@@ -254,6 +263,16 @@ func (s *Server) RollbackView(w http.ResponseWriter, r *http.Request) {
 	if err := tx.Commit(); err != nil {
 		s.writeError(w, http.StatusInternalServerError, "", err)
 		return
+	}
+
+	// Removed, not zeroed, and only now the transaction has committed -- see
+	// ViewRolloutPct's doc comment in internal/metrics for why absence
+	// rather than a zero value is what a rolled-back version must report.
+	// A rollback whose commit fails above returns before reaching this
+	// line, so the series survives exactly as long as the row it describes
+	// claims to still be active.
+	if s.Metrics != nil {
+		s.Metrics.ViewRolloutPct.DeleteLabelValues(name, strconv.Itoa(req.Version))
 	}
 
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{

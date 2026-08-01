@@ -15,9 +15,12 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	gethmath "github.com/ethereum/go-ethereum/common/math"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"miniedge/blockchain/internal/metrics"
 	"miniedge/blockchain/internal/store"
 	"miniedge/blockchain/internal/testdb"
 )
@@ -437,6 +440,53 @@ func TestPipeline_HandlesReorg(t *testing.T) {
 		"one reorg, one rollback version — re-ingestion must not add another")
 }
 
+// TestPipeline_ReorgIncrementsMetrics is TestPipeline_HandlesReorg's fixture
+// (five canonical blocks, then a two-block-deep fork) with a metrics
+// instance attached, proving OnBlock's own committed reorg is what drives
+// ReorgsDetected and RowsOrphaned -- not merely that calling those
+// collectors directly works (internal/metrics/metrics_test.go already
+// covers that in isolation).
+//
+// The registry is built fresh in this test, never chain.DefaultMetrics or
+// prometheus.DefaultRegisterer: see internal/metrics' own doc comment for
+// why a shared default would make this assertion meaningless the moment a
+// second test in this binary also drove a reorg through it.
+func TestPipeline_ReorgIncrementsMetrics(t *testing.T) {
+	p, fetcher, _ := newTestPipeline(t, 64)
+	reg := prometheus.NewRegistry()
+	m := metrics.NewIndexerMetrics(reg)
+	p.SetMetrics(m)
+
+	for n := uint64(1); n <= 5; n++ {
+		require.NoError(t, feed(t, p, pipelineBlock(n)))
+	}
+	assert.Equal(t, float64(0), testutil.ToFloat64(m.RowsOrphaned),
+		"ordinary block ingestion with no reorg must not touch the orphan counter")
+
+	// The same depth-2 fork TestPipeline_HandlesReorg drives: common
+	// ancestor 3, orphaning blocks 4 and 5 (2 rows, one swap each).
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fetcher.add(fork4)
+
+	require.NoError(t, feed(t, p, fork5))
+
+	assert.Equal(t, float64(1), testutil.ToFloat64(m.ReorgsDetected.WithLabelValues(metrics.DepthBucket(2))),
+		"one reorg of depth 2 must land in the depth_bucket=\"2-5\" series")
+	assert.Equal(t, float64(0), testutil.ToFloat64(m.ReorgsDetected.WithLabelValues(metrics.DepthBucket(1))),
+		"a depth-2 reorg must not also be counted under a different bucket")
+	assert.Equal(t, float64(2), testutil.ToFloat64(m.RowsOrphaned),
+		"exactly the 2 rows MarkOrphaned actually touched (block 4 and block 5's swaps)")
+
+	// Re-ingesting the new fork's block 4 must not double-count: it is the
+	// same commit_log invariant TestPipeline_HandlesReorg checks for
+	// commit_log rows, applied to the metrics that are supposed to track it.
+	require.NoError(t, feed(t, p, fork4))
+	assert.Equal(t, float64(1), testutil.ToFloat64(m.ReorgsDetected.WithLabelValues(metrics.DepthBucket(2))),
+		"re-ingesting the replacement fork must not report a second reorg")
+	assert.Equal(t, float64(2), testutil.ToFloat64(m.RowsOrphaned))
+}
+
 // insertViewOutputRow seeds one view_output row directly with plain SQL,
 // mirroring insertSwap's own reasoning: internal/chain must not import
 // internal/views' test helpers just to seed a table, and view_output has no
@@ -632,6 +682,56 @@ func TestPipeline_ReorgWriteFailureHalts(t *testing.T) {
 	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'orphaned'"))
 	assert.Equal(t, 5, countRows(t, s, "SELECT count(*) FROM blocks"),
 		"the new fork's block must not land without its rollback")
+}
+
+// TestPipeline_ReorgWriteFailureDoesNotIncrementMetrics is
+// TestPipeline_ReorgWriteFailureHalts's fixture (a rollback whose
+// transaction fails because a finalized row sits inside the range
+// MarkOrphaned must clear) with a metrics instance attached.
+//
+// This is the direct test for the after-commit placement this task's brief
+// calls "the most valuable one here": OnBlock's metrics recording sits
+// after the `if txErr != nil { return ... }` check, never inside the
+// WithTx closure, specifically so a transaction that rolls back is never
+// counted. A recording call that had drifted inside the closure -- even
+// after MarkOrphaned's own successful write, since the transaction as a
+// whole still rolls back when a later statement in it fails -- would
+// increment ReorgsDetected here despite nothing landing in the database,
+// and this is the only test in this package that would catch it.
+func TestPipeline_ReorgWriteFailureDoesNotIncrementMetrics(t *testing.T) {
+	p, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+	reg := prometheus.NewRegistry()
+	m := metrics.NewIndexerMetrics(reg)
+	p.SetMetrics(m)
+
+	for n := uint64(1); n <= 5; n++ {
+		require.NoError(t, feed(t, p, pipelineBlock(n)))
+	}
+	_, err := s.DB.ExecContext(ctx,
+		"UPDATE swap_events SET confidence = 'finalized' WHERE block_number = 4")
+	require.NoError(t, err)
+
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fetcher.add(fork4)
+
+	err = p.OnBlock(ctx, fork5, nil)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrPipelineHalted)
+
+	// The database-level assertions TestPipeline_ReorgWriteFailureHalts
+	// already makes (no rollback row, no orphaned row) prove nothing
+	// committed. These prove the metrics agree with the database: a rolled
+	// back transaction must leave both collectors exactly where they
+	// started, across every depth_bucket a reorg of this depth could have
+	// landed in, not just the one it would have used.
+	for _, bucket := range []string{"0", "1", "2-5", "6-20", "21-64", "65+"} {
+		assert.Equalf(t, float64(0), testutil.ToFloat64(m.ReorgsDetected.WithLabelValues(bucket)),
+			"depth_bucket=%q must still read zero after a reorg whose transaction rolled back", bucket)
+	}
+	assert.Equal(t, float64(0), testutil.ToFloat64(m.RowsOrphaned),
+		"a rolled-back transaction must not add to RowsOrphaned even though MarkOrphaned briefly succeeded inside it")
 }
 
 // TestPipeline_BlockRedeliveryIsIdempotent proves a redelivered block (the

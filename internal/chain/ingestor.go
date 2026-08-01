@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	"miniedge/blockchain/internal/metrics"
 )
 
 // defaultReconnectDelay is how long Run waits before retrying after the
@@ -104,6 +106,13 @@ type Ingestor struct {
 	// rewind on the spot.
 	rewindTarget uint64
 	hasRewind    bool
+
+	// metrics is where IngestionLag is set as new heads arrive (see
+	// processBlock). Nil until a caller sets it with SetMetrics; every write
+	// through it is guarded by a nil check, so an Ingestor built without one
+	// (every existing NewIngestor call site, including every test in this
+	// package) behaves exactly as before.
+	metrics *metrics.IndexerMetrics
 }
 
 // NewIngestor builds an Ingestor that will read new blocks and pool
@@ -176,6 +185,36 @@ func (i *Ingestor) RewindTo(n uint64) {
 func (i *Ingestor) SeedCursor(n uint64) {
 	i.lastBlock = n
 	i.hasRewind = false
+}
+
+// SetMetrics wires m into the ingestor so IngestionLag reflects how far
+// behind each arriving head this ingestor's cursor was. cmd/indexer's
+// main() calls this once, with chain.DefaultMetrics; a test that wants to
+// assert on a specific value builds its own isolated
+// metrics.NewIndexerMetrics(prometheus.NewRegistry()) instead.
+func (i *Ingestor) SetMetrics(m *metrics.IndexerMetrics) {
+	i.metrics = m
+}
+
+// ingestionLag reports how many blocks behind head the ingestor's cursor
+// (last) was, before this call starts backfilling toward it.
+//
+// last == 0 is treated as "no lag" rather than "head blocks of lag":
+// that is a cold start (SeedCursor was never called, or this is the very
+// first head this process has ever seen), and a fresh cursor's zero value
+// says nothing about how far behind the chain this process actually is —
+// reporting (head - 0) would spike IngestionLag to whatever height the
+// chain happens to be at on every single process start. head <= last is
+// the ordinary caught-up case (this head is not ahead of what was already
+// processed — for instance a duplicate delivery) and reports zero rather
+// than a negative number, which a Gauge backed by float64 could represent
+// but which would mean something has gone backwards, and nothing in this
+// ingestor's design allows that.
+func ingestionLag(last, head uint64) int {
+	if last == 0 || head <= last {
+		return 0
+	}
+	return int(head - last)
 }
 
 // verifyChainID confirms the connected node is actually Base mainnet
@@ -291,6 +330,16 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 // depth-1 reorg on any mismatch; see ReorgEvent for why that was wrong and
 // what replaced it.
 func (i *Ingestor) processBlock(ctx context.Context, b *Block) error {
+	// Recorded before anything else in this call touches i.lastBlock: b is
+	// the most recently received chain head (see IngestionLag's doc comment
+	// in internal/metrics), and i.lastBlock here is the cursor's value
+	// exactly as it stood before this call started doing anything about the
+	// gap between them — which is the question IngestionLag exists to
+	// answer, not "how far behind was the cursor after this call caught up".
+	if i.metrics != nil {
+		i.metrics.IngestionLag.Set(float64(ingestionLag(i.lastBlock, b.Number)))
+	}
+
 	// Take the pending rewind now rather than clearing it at the end.
 	//
 	// The end is too late, because the dispatches below can request a

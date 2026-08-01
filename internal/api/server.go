@@ -67,7 +67,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"miniedge/blockchain/internal/metrics"
 	"miniedge/blockchain/internal/store"
 )
 
@@ -86,6 +88,15 @@ type Server struct {
 	Store  *store.Store
 	Mux    *chi.Mux
 	logger *slog.Logger
+
+	// Metrics is where PromoteView and RollbackView record
+	// ViewRolloutPct. NewServer wires it to DefaultMetrics; a test that
+	// wants an isolated registry (see internal/metrics' own doc comment
+	// on why prometheus.DefaultRegisterer -- and, by extension,
+	// DefaultMetricsRegistry -- is never the right choice for a test
+	// asserting on specific values) calls SetMetrics with its own
+	// metrics.NewAPIMetrics(prometheus.NewRegistry()) instead.
+	Metrics *metrics.APIMetrics
 }
 
 // NewServer builds a Server with every route registered and ready to
@@ -103,13 +114,22 @@ func NewServer(db *sql.DB, logger *slog.Logger) *Server {
 	r.Use(middleware.Recoverer)
 
 	s := &Server{
-		DB:     db,
-		Store:  &store.Store{DB: db},
-		Mux:    r,
-		logger: logger,
+		DB:      db,
+		Store:   &store.Store{DB: db},
+		Mux:     r,
+		logger:  logger,
+		Metrics: DefaultMetrics,
 	}
 
 	r.Get("/health", s.Health)
+	// Served from DefaultMetricsRegistry directly, not from s.Metrics: the
+	// registry is the stable, long-lived object promhttp.HandlerFor needs
+	// (it gathers at request time, from whatever is registered against it
+	// right now), whereas s.Metrics can be swapped after construction via
+	// SetMetrics -- a test does exactly that to get an isolated instance to
+	// assert against, without wanting its promote/rollback calls to also
+	// start showing up on this route.
+	r.Handle("/metrics", promhttp.HandlerFor(DefaultMetricsRegistry, promhttp.HandlerOpts{}))
 	r.Get("/events", s.ListEvents)
 	r.Get("/events/{as_of_block}", s.ListEventsAsOf)
 	r.Get("/tables/{name}", s.GetTable)
@@ -130,6 +150,14 @@ func NewServer(db *sql.DB, logger *slog.Logger) *Server {
 // and a readiness probe indistinguishable.
 func (s *Server) Health(w http.ResponseWriter, _ *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// SetMetrics overrides the APIMetrics instance PromoteView/RollbackView
+// write ViewRolloutPct into. See the Metrics field's doc comment for why a
+// test calls this instead of relying on the DefaultMetrics NewServer wires
+// in automatically.
+func (s *Server) SetMetrics(m *metrics.APIMetrics) {
+	s.Metrics = m
 }
 
 // Serve runs the HTTP server until ctx is cancelled, then shuts it down

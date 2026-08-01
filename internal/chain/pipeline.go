@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
 
+	"miniedge/blockchain/internal/metrics"
 	"miniedge/blockchain/internal/store"
 	"miniedge/blockchain/internal/views"
 )
@@ -50,6 +51,16 @@ type Pipeline struct {
 	detector *ReorgDetector
 	logger   *slog.Logger
 
+	// metrics is where a committed reorg's ReorgsDetected and RowsOrphaned
+	// observations are recorded (see OnBlock). Nil until a caller sets it
+	// with SetMetrics -- deliberately not a NewPipeline parameter, so every
+	// existing call site (production and every test in this package) keeps
+	// compiling and behaving exactly as before. Every write through it is
+	// guarded by a nil check rather than this field being required, the
+	// same "instrumentation is optional, correctness never depends on it"
+	// contract Ingestor.metrics follows.
+	metrics *metrics.IndexerMetrics
+
 	// mu guards everything below it. The ingestor drives a single head
 	// loop today, but the halt state is also read by whatever supervises
 	// the process, so it needs to be safe to touch from another goroutine.
@@ -77,6 +88,23 @@ func (p *Pipeline) WatchReorgs(fn func(ReorgEvent)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.reorgObservers = append(p.reorgObservers, fn)
+}
+
+// SetMetrics wires m into the pipeline so a reorg OnBlock resolves and
+// commits gets recorded on it. It is a post-construction setter rather than
+// a WatchReorgs callback because a ReorgEvent alone does not carry the
+// orphaned row count OnBlock's own transaction produces (see RowsOrphaned's
+// doc comment in internal/metrics) -- recording both from one call site,
+// right where both values are already in scope, avoids threading that count
+// through the observer interface just for this one caller.
+//
+// cmd/indexer's main() calls this once, with chain.DefaultMetrics. Tests
+// that want to assert on specific values pass their own
+// metrics.NewIndexerMetrics(prometheus.NewRegistry()) instead — see
+// internal/metrics' own doc comment for why an isolated registry, never the
+// global default, is what a test needs.
+func (p *Pipeline) SetMetrics(m *metrics.IndexerMetrics) {
+	p.metrics = m
 }
 
 // OnHalt registers the operator-notification hook, called exactly once if
@@ -211,9 +239,10 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 	// type comment — so the write that resolves it gets exactly one
 	// attempt.
 	//
-	// inserted and restored are read after the transaction commits, so they
-	// are declared out here rather than inside the closure.
-	inserted, restored := 0, 0
+	// inserted, restored and orphaned are read after the transaction
+	// commits, so they are declared out here rather than inside the
+	// closure.
+	inserted, restored, orphaned := 0, 0, 0
 
 	// WithTx opens transactions at Postgres's default READ COMMITTED. That
 	// is enough here: what the invariants need is atomicity — all of these
@@ -228,6 +257,7 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 			if err != nil {
 				return err
 			}
+			orphaned = n
 			if _, err := store.RecordCommit(ctx, tx, "swap_events", "rollback", &from, &to, n, nil); err != nil {
 				return err
 			}
@@ -290,6 +320,32 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 	})
 	if txErr != nil {
 		return p.failWithReorgInFlight(ev, fmt.Errorf("chain: pipeline: append block %d: %w", b.Number, txErr))
+	}
+
+	// Recorded only now the transaction has committed, and never inside the
+	// closure above. Two reasons, both load-bearing:
+	//
+	//  1. A metric must never affect durability. p.metrics is instrumentation
+	//     a human reads later, not a write this store depends on, so it must
+	//     never gain the power to make OnBlock fail or retry.
+	//  2. A transaction that rolls back must never be counted. Moving this
+	//     block one line earlier -- inside WithTx's closure, even after its
+	//     very last write -- would introduce exactly the defect class
+	//     failWithReorgInFlight's doc comment forbids: a new way for
+	//     something to go wrong between "the reorg was consumed" and "the
+	//     reorg was durably persisted". It would also be a *silent* instance
+	//     of that class, since a metrics call is not a return value anything
+	//     here checks, and TestPipeline_ReorgWriteFailureDoesNotIncrementMetrics
+	//     is the test that would catch it moving back.
+	//
+	// orphaned is read even though it is only ever non-zero when ev != nil
+	// (see the closure above): the guard is on ev, not on orphaned being
+	// positive, because a reorg with zero orphaned rows is a real, if
+	// unusual, outcome (CommonAncestor == OldTip) and still belongs in
+	// ReorgsDetected.
+	if ev != nil && p.metrics != nil {
+		p.metrics.ReorgsDetected.WithLabelValues(metrics.DepthBucket(ev.Depth)).Inc()
+		p.metrics.RowsOrphaned.Add(float64(orphaned))
 	}
 
 	// Logged only now the transaction has committed. Inside it this claimed

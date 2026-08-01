@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 
+	"miniedge/blockchain/internal/metrics"
 	"miniedge/blockchain/internal/store"
 )
 
@@ -53,6 +54,17 @@ func NewIndexer(s *store.Store, client RPCClient, fetcher BlockFetcher, poolAddr
 	})
 
 	return &Indexer{Ingestor: ingestor, Pipeline: pipeline, store: s, logger: logger}
+}
+
+// SetMetrics wires m into both halves of the assembly that produce
+// IndexerMetrics observations: the Pipeline (ReorgsDetected, RowsOrphaned)
+// and the Ingestor (IngestionLag). It exists so cmd/indexer's main() has
+// one call to make instead of two, mirroring how NewIndexer itself wires
+// Pipeline and Ingestor together in one place rather than leaving main() to
+// get the wiring right by hand.
+func (ix *Indexer) SetMetrics(m *metrics.IndexerMetrics) {
+	ix.Pipeline.SetMetrics(m)
+	ix.Ingestor.SetMetrics(m)
 }
 
 // Run resumes from recorded history and then follows the chain until ctx

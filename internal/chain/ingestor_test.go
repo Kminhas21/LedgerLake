@@ -9,8 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"miniedge/blockchain/internal/metrics"
 )
 
 // fakeRPCClient is a test double for RPCClient. It never dials a real
@@ -577,6 +581,69 @@ func TestIngestor_DispatchFailure_DoesNotAdvanceTheCursor(t *testing.T) {
 		got = append(got, b.Number)
 	}
 	assert.Equal(t, []uint64{6, 7, 8}, got, "the failed height must be retried, not skipped")
+}
+
+// TestIngestionLag_ComputesBlocksBehindHead drives the pure helper directly
+// across its documented special cases: a cold start (last == 0) must read
+// as no lag rather than a spurious spike to whatever height the chain is
+// at, catching up or a duplicate delivery (head <= last) must read zero
+// rather than negative, and genuine lag must be the plain difference.
+func TestIngestionLag_ComputesBlocksBehindHead(t *testing.T) {
+	cases := []struct {
+		name       string
+		last, head uint64
+		want       int
+	}{
+		{"cold start reports no lag, not head blocks of it", 0, 1_000_000, 0},
+		{"caught up", 10, 10, 0},
+		{"duplicate delivery (head behind last)", 10, 9, 0},
+		{"genuine lag", 10, 15, 5},
+		{"large gap after a long disconnect", 100, 164, 64},
+	}
+	for _, tc := range cases {
+		assert.Equalf(t, tc.want, ingestionLag(tc.last, tc.head), tc.name)
+	}
+}
+
+// TestIngestor_ProcessBlock_SetsIngestionLagGauge drives processBlock (not
+// just the pure helper above) to prove the wiring: the gauge reflects the
+// gap between the cursor and the arriving head *as it stood before this
+// call started backfilling* -- so a head arriving after a real gap reports
+// the full gap width, even though this same call goes on to close it, and a
+// later, ordinary head (arriving exactly one past a now-caught-up cursor)
+// reports the small, near-zero value steady-state ingestion produces.
+func TestIngestor_ProcessBlock_SetsIngestionLagGauge(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &fakeSink{}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+	reg := prometheus.NewRegistry()
+	m := metrics.NewIndexerMetrics(reg)
+	ing.SetMetrics(m)
+
+	require.NoError(t, ing.processBlock(context.Background(),
+		&Block{Number: 1, Hash: "0xb1", ParentHash: "0xgenesis", Timestamp: time.Now()}))
+	assert.Equal(t, float64(0), testutil.ToFloat64(m.IngestionLag),
+		"the very first head this process has ever seen is a cold start, not lag")
+
+	for n := uint64(2); n <= 9; n++ {
+		client.addBlock(&Block{Number: n, Hash: fmt.Sprintf("0xb%d", n), ParentHash: fmt.Sprintf("0xb%d", n-1)})
+	}
+	// The cursor sits at 1; head 10 arrives directly (a 9-block gap, the
+	// normal aftermath of a dropped WebSocket subscription).
+	require.NoError(t, ing.processBlock(context.Background(),
+		&Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9", Timestamp: time.Now()}))
+	assert.Equal(t, float64(9), testutil.ToFloat64(m.IngestionLag),
+		"must report the full gap as it stood when this head arrived, not the 0 this same call ends at")
+
+	// The backfill above already caught the cursor up to 10 (dispatchBlock
+	// advances i.lastBlock as it goes), so the very next, ordinary head --
+	// one past the cursor, no gap -- must report the small value steady-state
+	// ingestion produces, not the stale 9 left over from the last call.
+	client.addBlock(&Block{Number: 11, Hash: "0xb11", ParentHash: "0xb10"})
+	require.NoError(t, ing.processBlock(context.Background(),
+		&Block{Number: 11, Hash: "0xb11", ParentHash: "0xb10", Timestamp: time.Now()}))
+	assert.Equal(t, float64(1), testutil.ToFloat64(m.IngestionLag),
+		"once caught up, an ordinary next head must bring the gauge back down, not leave it at the old gap")
 }
 
 // TestIngestor_ProcessBlock_NoReorgOnFirstBlock proves the very first
