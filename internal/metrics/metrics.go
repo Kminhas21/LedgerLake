@@ -116,13 +116,24 @@ type IndexerMetrics struct {
 	RowsOrphaned prometheus.Counter
 
 	// IngestionLag reports, as of the most recently received chain head,
-	// how many blocks behind that head the ingestor's own cursor was
-	// before it started processing it (see chain.ingestionLag). Zero means
-	// caught up. A value that keeps climbing instead of returning to zero
-	// between heads means backfill genuinely cannot keep pace with new
-	// blocks -- a slow RPC endpoint, an overloaded database, or a pipeline
-	// halt silently leaving the ingestor stalled while new heads keep
-	// arriving on the subscription.
+	// how many blocks are still pending *before* that head -- that is,
+	// blocks strictly between the ingestor's cursor and the arriving head,
+	// not counting the head itself (see chain.ingestionLag). Zero is the
+	// ordinary, healthy reading: on Base's normal single-block cadence a
+	// new head arrives exactly one block past the cursor, which has no
+	// blocks strictly between them, so a caught-up ingestor reads 0 on
+	// essentially every head, not merely "sometimes, between gaps". A
+	// non-zero value means at least one full block sits between what was
+	// already processed and what just arrived -- the gap a dropped
+	// WebSocket subscription, or a node coalescing several new heads into
+	// one notification, leaves behind, which the ingestor's own backfill
+	// loop is about to close before finishing this head. A single elevated
+	// reading is therefore expected and self-resolving, not an alert
+	// condition by itself; a value that stays elevated *across several
+	// consecutive heads* is the real signal, since that only happens when
+	// backfill itself cannot keep pace -- a slow RPC endpoint, an
+	// overloaded database, or a pipeline halt silently leaving the cursor
+	// stalled while new heads keep arriving on the subscription.
 	IngestionLag prometheus.Gauge
 }
 

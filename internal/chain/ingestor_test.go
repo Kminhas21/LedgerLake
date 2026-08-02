@@ -586,8 +586,13 @@ func TestIngestor_DispatchFailure_DoesNotAdvanceTheCursor(t *testing.T) {
 // TestIngestionLag_ComputesBlocksBehindHead drives the pure helper directly
 // across its documented special cases: a cold start (last == 0) must read
 // as no lag rather than a spurious spike to whatever height the chain is
-// at, catching up or a duplicate delivery (head <= last) must read zero
-// rather than negative, and genuine lag must be the plain difference.
+// at, catching up or a duplicate delivery (head <= last) must read zero,
+// and — the case that makes 0 the ordinary healthy reading rather than a
+// value only seen "between gaps" — an everyday next head (head == last+1)
+// must also read zero, since head itself is backlog this very call is
+// about to process, not blocks still waiting behind it. Only a head
+// arriving more than one block past the cursor produces a non-zero
+// reading, and it is exactly the count of blocks strictly between them.
 func TestIngestionLag_ComputesBlocksBehindHead(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -595,10 +600,12 @@ func TestIngestionLag_ComputesBlocksBehindHead(t *testing.T) {
 		want       int
 	}{
 		{"cold start reports no lag, not head blocks of it", 0, 1_000_000, 0},
-		{"caught up", 10, 10, 0},
+		{"caught up (duplicate delivery of the current head)", 10, 10, 0},
 		{"duplicate delivery (head behind last)", 10, 9, 0},
-		{"genuine lag", 10, 15, 5},
-		{"large gap after a long disconnect", 100, 164, 64},
+		{"ordinary next head: the healthy, steady-state reading", 10, 11, 0},
+		{"one block missed", 10, 12, 1},
+		{"genuine lag", 10, 15, 4},
+		{"large gap after a long disconnect", 100, 164, 63},
 	}
 	for _, tc := range cases {
 		assert.Equalf(t, tc.want, ingestionLag(tc.last, tc.head), tc.name)
@@ -606,12 +613,14 @@ func TestIngestionLag_ComputesBlocksBehindHead(t *testing.T) {
 }
 
 // TestIngestor_ProcessBlock_SetsIngestionLagGauge drives processBlock (not
-// just the pure helper above) to prove the wiring: the gauge reflects the
-// gap between the cursor and the arriving head *as it stood before this
-// call started backfilling* -- so a head arriving after a real gap reports
-// the full gap width, even though this same call goes on to close it, and a
-// later, ordinary head (arriving exactly one past a now-caught-up cursor)
-// reports the small, near-zero value steady-state ingestion produces.
+// just the pure helper above) to prove the wiring: the gauge reflects, as
+// of the arriving head, how many blocks are still pending *ahead of* that
+// head -- so a head arriving after a real gap reports the width of the gap
+// excluding the head itself, and both the very first head (a cold start)
+// and every ordinary, ungapped head afterward report the healthy baseline
+// of 0 -- not "0 only sometimes, 1 the rest of the time", which is what an
+// earlier version of this metric produced by counting the head itself as
+// lag.
 func TestIngestor_ProcessBlock_SetsIngestionLagGauge(t *testing.T) {
 	client := newFakeRPCClient()
 	sink := &fakeSink{}
@@ -628,22 +637,24 @@ func TestIngestor_ProcessBlock_SetsIngestionLagGauge(t *testing.T) {
 	for n := uint64(2); n <= 9; n++ {
 		client.addBlock(&Block{Number: n, Hash: fmt.Sprintf("0xb%d", n), ParentHash: fmt.Sprintf("0xb%d", n-1)})
 	}
-	// The cursor sits at 1; head 10 arrives directly (a 9-block gap, the
-	// normal aftermath of a dropped WebSocket subscription).
+	// The cursor sits at 1; head 10 arrives directly (an 8-block gap --
+	// heights 2..9 -- the normal aftermath of a dropped WebSocket
+	// subscription; head 10 itself is not counted as part of the gap).
 	require.NoError(t, ing.processBlock(context.Background(),
 		&Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9", Timestamp: time.Now()}))
-	assert.Equal(t, float64(9), testutil.ToFloat64(m.IngestionLag),
-		"must report the full gap as it stood when this head arrived, not the 0 this same call ends at")
+	assert.Equal(t, float64(8), testutil.ToFloat64(m.IngestionLag),
+		"must report the gap as it stood when this head arrived, not the 0 this same call ends at")
 
 	// The backfill above already caught the cursor up to 10 (dispatchBlock
 	// advances i.lastBlock as it goes), so the very next, ordinary head --
-	// one past the cursor, no gap -- must report the small value steady-state
-	// ingestion produces, not the stale 9 left over from the last call.
+	// one past the cursor, no gap -- must report the same healthy 0 the
+	// very first head did, not a stale nonzero value left over from the
+	// last call and not a permanent "1" baseline.
 	client.addBlock(&Block{Number: 11, Hash: "0xb11", ParentHash: "0xb10"})
 	require.NoError(t, ing.processBlock(context.Background(),
 		&Block{Number: 11, Hash: "0xb11", ParentHash: "0xb10", Timestamp: time.Now()}))
-	assert.Equal(t, float64(1), testutil.ToFloat64(m.IngestionLag),
-		"once caught up, an ordinary next head must bring the gauge back down, not leave it at the old gap")
+	assert.Equal(t, float64(0), testutil.ToFloat64(m.IngestionLag),
+		"once caught up, an ordinary next head must read the same 0 baseline, not a stale gap or a permanent 1")
 }
 
 // TestIngestor_ProcessBlock_NoReorgOnFirstBlock proves the very first

@@ -335,8 +335,15 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 	//     something to go wrong between "the reorg was consumed" and "the
 	//     reorg was durably persisted". It would also be a *silent* instance
 	//     of that class, since a metrics call is not a return value anything
-	//     here checks, and TestPipeline_ReorgWriteFailureDoesNotIncrementMetrics
-	//     is the test that would catch it moving back.
+	//     here checks. TestPipeline_ReorgWriteFailureDoesNotIncrementMetrics
+	//     would not catch that particular regression on its own -- its
+	//     fixture fails inside MarkOrphaned's own upfront guard, before any
+	//     write has happened at all, so nothing placed later in this branch,
+	//     right or wrong, ever runs in that test. It is
+	//     TestPipeline_ReorgWriteFailureAfterAWriteHaltsCleanly, whose
+	//     fixture fails *after* MarkOrphaned has genuinely written inside
+	//     the transaction, that would catch a metrics call (or any other
+	//     code) drifting into this closure.
 	//
 	// orphaned is read even though it is only ever non-zero when ev != nil
 	// (see the closure above): the guard is on ev, not on orphaned being

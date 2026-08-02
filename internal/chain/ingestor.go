@@ -187,8 +187,8 @@ func (i *Ingestor) SeedCursor(n uint64) {
 	i.hasRewind = false
 }
 
-// SetMetrics wires m into the ingestor so IngestionLag reflects how far
-// behind each arriving head this ingestor's cursor was. cmd/indexer's
+// SetMetrics wires m into the ingestor so IngestionLag reflects how many
+// blocks are still pending ahead of each arriving head. cmd/indexer's
 // main() calls this once, with chain.DefaultMetrics; a test that wants to
 // assert on a specific value builds its own isolated
 // metrics.NewIndexerMetrics(prometheus.NewRegistry()) instead.
@@ -196,16 +196,30 @@ func (i *Ingestor) SetMetrics(m *metrics.IndexerMetrics) {
 	i.metrics = m
 }
 
-// ingestionLag reports how many blocks behind head the ingestor's cursor
-// (last) was, before this call starts backfilling toward it.
+// ingestionLag reports how many blocks are strictly pending between the
+// ingestor's cursor (last) and an arriving head, not counting head itself,
+// before this call starts backfilling toward it.
 //
-// last == 0 is treated as "no lag" rather than "head blocks of lag":
-// that is a cold start (SeedCursor was never called, or this is the very
-// first head this process has ever seen), and a fresh cursor's zero value
-// says nothing about how far behind the chain this process actually is —
-// reporting (head - 0) would spike IngestionLag to whatever height the
-// chain happens to be at on every single process start. head <= last is
-// the ordinary caught-up case (this head is not ahead of what was already
+// head itself is deliberately excluded from the count. head is the block
+// this very call is about to process, not backlog sitting in front of it —
+// and excluding it is what makes 0 the reading an ordinary, healthy head
+// produces: on Base's normal single-block cadence, head is exactly
+// last+1, which has no blocks strictly between them. Counting head as lag
+// (an earlier version of this function did, returning head-last) made 1
+// the permanent steady-state reading instead of 0, which is indistinguishable
+// from "one block of unresolved backlog" and leaves no threshold a
+// consumer could alert on without hand-tuning around a baseline that isn't
+// actually zero. See IngestionLag's own doc comment in internal/metrics for
+// the full reasoning about what a non-zero reading, and one that stays
+// elevated across several heads, each mean.
+//
+// last == 0 is treated as "no lag" rather than "head blocks of lag": that
+// is a cold start (SeedCursor was never called, or this is the very first
+// head this process has ever seen), and a fresh cursor's zero value says
+// nothing about how far behind the chain this process actually is —
+// reporting head-1 would spike IngestionLag to whatever height the chain
+// happens to be at on every single process start. head <= last is the
+// ordinary caught-up case (this head is not ahead of what was already
 // processed — for instance a duplicate delivery) and reports zero rather
 // than a negative number, which a Gauge backed by float64 could represent
 // but which would mean something has gone backwards, and nothing in this
@@ -214,7 +228,7 @@ func ingestionLag(last, head uint64) int {
 	if last == 0 || head <= last {
 		return 0
 	}
-	return int(head - last)
+	return int(head-last) - 1
 }
 
 // verifyChainID confirms the connected node is actually Base mainnet

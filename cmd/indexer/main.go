@@ -29,6 +29,7 @@ import (
 	"os/signal"
 	"strconv"
 	"syscall"
+	"time"
 
 	"miniedge/blockchain/internal/chain"
 	"miniedge/blockchain/internal/metrics"
@@ -42,6 +43,18 @@ const defaultPool = "0xd0b53d9277642d899df5c87a3966a349a798f224"
 // METRICS_ADDR is unset. Distinct from cmd/api's default :8080 so both
 // binaries can run on one host without a collision.
 const defaultMetricsAddr = ":9100"
+
+// metricsBindGrace bounds how long run() waits, right after launching the
+// metrics listener, to find out whether it actually bound. metrics.Serve
+// gives no explicit "bound OK" signal (see its own doc comment —
+// ListenAndServe blocks until Shutdown or failure, full stop), so a short
+// quiet window is the loudest signal available without changing that
+// contract: a bind failure (a typo'd address, a colliding port from a
+// second instance on the same host) surfaces on http.Server's listener
+// setup, which happens essentially immediately — nowhere close to this
+// bound — so anything that does show up within it is a genuine failure,
+// not a slow-starting server.
+const metricsBindGrace = 500 * time.Millisecond
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
@@ -130,13 +143,36 @@ func run(logger *slog.Logger) error {
 	metricsErrCh := make(chan error, 1)
 	go func() { metricsErrCh <- metrics.Serve(runCtx, metricsAddr, chain.DefaultMetricsRegistry) }()
 
+	// Every other startup dependency below this point fails fast:
+	// DATABASE_URL, BASE_WS_URL/BASE_HTTP_URL and store.VerifySchema all
+	// refuse to start the indexer at all if they're wrong. A colliding or
+	// typo'd METRICS_ADDR must not be ingestion-fatal the same way — the
+	// whole point of Task 14 is that instrumentation can never gain the
+	// power to stop the indexer — but it must not be *silent* either: an
+	// indexer that ingests perfectly and was simply never scrapable, with
+	// nothing in the logs saying so, can run for the life of the process
+	// before anyone notices. See this task's fix report, Finding 2.
+	if metricsErr, failed := awaitMetricsBind(metricsErrCh, metricsBindGrace); failed {
+		logger.Error("metrics listener failed to start; continuing without it",
+			"err", metricsErr, "metrics_addr", metricsAddr)
+		// Serve already returned, so metricsErrCh has already delivered its
+		// one value and no goroutine is left to send another — draining it
+		// again below (after ix.Run returns) would block forever. A closed
+		// channel that awaitMetricsBind can recognize is simpler to reason
+		// about here than threading an extra bool through to the drain.
+		close(metricsErrCh)
+	}
+
 	logger.Info("starting indexer", "pool", pool, "reorg_lookback", lookback, "metrics_addr", metricsAddr)
 
 	runErr := ix.Run(runCtx)
 	// Whichever of the two stopped first, stop the other and wait for it —
 	// the same bounded-shutdown contract metrics.Serve and ix.Run each
 	// already give their own callers individually, just applied to both of
-	// them together here.
+	// them together here. If the metrics listener already failed and its
+	// channel was closed above, receiving from it now yields the zero value
+	// (nil) instantly instead of blocking — exactly what's wanted, since
+	// there is nothing left to wait for.
 	cancelRun()
 	metricsErr := <-metricsErrCh
 
@@ -148,6 +184,22 @@ func run(logger *slog.Logger) error {
 		return runErr
 	}
 	return metricsErr
+}
+
+// awaitMetricsBind waits up to grace for the metrics listener to report a
+// failure on errCh, so a bind failure is visible at startup instead of
+// silently sitting in the channel for the life of a healthy process (see
+// metricsBindGrace's doc comment). failed is true only if Serve had
+// already returned within the window; a timeout with nothing received
+// means no news, which for a listener that either binds immediately or
+// fails immediately is good news.
+func awaitMetricsBind(errCh <-chan error, grace time.Duration) (err error, failed bool) {
+	select {
+	case err = <-errCh:
+		return err, true
+	case <-time.After(grace):
+		return nil, false
+	}
 }
 
 func requireEnv(key string) (string, error) {

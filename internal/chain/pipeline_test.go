@@ -734,6 +734,128 @@ func TestPipeline_ReorgWriteFailureDoesNotIncrementMetrics(t *testing.T) {
 		"a rolled-back transaction must not add to RowsOrphaned even though MarkOrphaned briefly succeeded inside it")
 }
 
+// installRollbackInsertFailureTrigger installs a Postgres trigger that
+// fails exactly one specific commit_log INSERT: a 'rollback' row for
+// swap_events whose range starts at block 4 -- precisely the row OnBlock's
+// reorg branch tries to write via RecordCommit right after MarkOrphaned's
+// UPDATE/DELETE have already run in the same transaction (see
+// TestPipeline_ReorgWriteFailureAfterAWriteHaltsCleanly).
+//
+// This exists because every other induced-failure fixture in this file
+// (TestPipeline_ReorgWriteFailureHalts and its metrics counterpart) fails
+// inside MarkOrphaned's own upfront countFinalized guard, before any write
+// has happened at all -- which cannot distinguish "nothing runs after a
+// failure here" from "something ran after a failure here and then correctly
+// rolled back", because in that fixture nothing downstream of the guard
+// ever executes either way. A trigger is what lets a test provoke a failure
+// *after* a genuine write, without touching production code to do it.
+//
+// It is scoped as narrowly as the WHEN clause allows (table_name,
+// operation and the exact range start this test's own fixture produces)
+// so it can never fire for a commit_log row any other test in this
+// sequentially-run package writes; testdb.Acquire (held for this test's
+// entire lifetime via newTestPipeline) keeps any other package's tests
+// from touching commit_log while it exists. t.Cleanup drops it
+// unconditionally, including on failure, so a leftover trigger can never
+// outlive this test and break every later 'rollback' insert in the suite.
+func installRollbackInsertFailureTrigger(t *testing.T, db *sql.DB) {
+	t.Helper()
+	ctx := context.Background()
+
+	_, err := db.ExecContext(ctx, `
+		CREATE OR REPLACE FUNCTION chain_test_fail_rollback_insert() RETURNS trigger AS $f$
+		BEGIN
+			RAISE EXCEPTION 'chain_test: induced failure recording the rollback commit_log row';
+		END;
+		$f$ LANGUAGE plpgsql
+	`)
+	require.NoError(t, err)
+
+	_, err = db.ExecContext(ctx, `
+		CREATE TRIGGER chain_test_fail_rollback_insert_trigger
+		BEFORE INSERT ON commit_log
+		FOR EACH ROW
+		WHEN (NEW.table_name = 'swap_events' AND NEW.operation = 'rollback' AND NEW.block_range_start = 4)
+		EXECUTE FUNCTION chain_test_fail_rollback_insert()
+	`)
+	require.NoError(t, err)
+
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(context.Background(),
+			"DROP TRIGGER IF EXISTS chain_test_fail_rollback_insert_trigger ON commit_log")
+		_, _ = db.ExecContext(context.Background(),
+			"DROP FUNCTION IF EXISTS chain_test_fail_rollback_insert()")
+	})
+}
+
+// TestPipeline_ReorgWriteFailureAfterAWriteHaltsCleanly is the fixture
+// TestPipeline_ReorgWriteFailureHalts could not provide: a failure inside
+// OnBlock's reorg branch that happens *after* MarkOrphaned has genuinely
+// written (its UPDATE/DELETE both actually ran, uncommitted, inside this
+// transaction), rather than being refused by MarkOrphaned's own guard
+// before touching anything.
+//
+// This is the once-only-ReorgEvent class this project has spent two fix
+// rounds on before (see failWithReorgInFlight's doc comment), reached at
+// the one point in the transaction nothing in this test suite had
+// previously exercised: a downstream statement failing with real,
+// uncommitted upstream writes already sitting in the same transaction.
+// What must hold is unconditional -- Postgres's own atomicity guarantees
+// it regardless of which statement in a transaction fails -- but until this
+// test, nothing here actually drove that path and checked.
+func TestPipeline_ReorgWriteFailureAfterAWriteHaltsCleanly(t *testing.T) {
+	p, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+	reg := prometheus.NewRegistry()
+	m := metrics.NewIndexerMetrics(reg)
+	p.SetMetrics(m)
+
+	for n := uint64(1); n <= 5; n++ {
+		require.NoError(t, feed(t, p, pipelineBlock(n)))
+	}
+
+	fork4 := forkBlock(4, canonicalHash(3))
+	fork5 := forkBlock(5, fork4.Hash)
+	fetcher.add(fork4)
+
+	// Installed only now, after the canonical chain's own 'append' rows are
+	// already recorded -- so it cannot interfere with anything above, and
+	// targets exactly the 'rollback' row this reorg (common ancestor 3, so
+	// block_range_start = 4) is about to try to write.
+	installRollbackInsertFailureTrigger(t, s.DB)
+
+	err := p.OnBlock(ctx, fork5, nil)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, ErrPipelineHalted)
+	require.Error(t, p.Halted())
+
+	// The transaction rolled back cleanly. MarkOrphaned's UPDATE and DELETE
+	// both genuinely ran inside it -- that is the entire point of this
+	// fixture -- but Postgres's atomicity guarantee means neither may
+	// survive the abort that followed.
+	assert.Equal(t, "canonical", swapStatusFor(t, s, canonicalHash(4)),
+		"MarkOrphaned's UPDATE ran but must not survive the transaction's rollback")
+	assert.Equal(t, "canonical", swapStatusFor(t, s, canonicalHash(5)),
+		"MarkOrphaned's UPDATE ran but must not survive the transaction's rollback")
+	assert.Equal(t, canonicalHash(4), blockHashAt(t, s, 4),
+		"MarkOrphaned's DELETE ran but must not survive the transaction's rollback")
+	assert.Equal(t, canonicalHash(5), blockHashAt(t, s, 5),
+		"MarkOrphaned's DELETE ran but must not survive the transaction's rollback")
+	assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
+		"the row the trigger refused must not exist under any other guise")
+
+	// And the metrics agree with the database: nothing landed, so nothing
+	// was counted -- the same after-commit placement
+	// TestPipeline_ReorgWriteFailureDoesNotIncrementMetrics proves against a
+	// pre-write failure, now proven against a post-write one too.
+	for _, bucket := range []string{"0", "1", "2-5", "6-20", "21-64", "65+"} {
+		assert.Equalf(t, float64(0), testutil.ToFloat64(m.ReorgsDetected.WithLabelValues(bucket)),
+			"depth_bucket=%q must read zero: a rollback whose write genuinely started but did not commit must never be counted", bucket)
+	}
+	assert.Equal(t, float64(0), testutil.ToFloat64(m.RowsOrphaned),
+		"RowsOrphaned must stay zero even though MarkOrphaned's UPDATE briefly, really, touched 2 rows inside the aborted transaction")
+}
+
 // TestPipeline_BlockRedeliveryIsIdempotent proves a redelivered block (the
 // ordinary consequence of a backfill re-fetching a height it already has)
 // neither duplicates swap rows nor invents a second version for a write
