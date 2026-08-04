@@ -1,0 +1,89 @@
+# Local development infrastructure for LedgerLake.
+#
+# Scope: this file brings up the three *supporting* services --
+# Postgres (the append-only commit log lives here), Prometheus (scrapes
+# metrics), and Grafana (visualizes them). It does NOT run the Go binaries.
+# There is no Dockerfile in this project and none is added here: cmd/indexer
+# and cmd/api are meant to run on the host, straight out of `go run`, which
+# is how every bit of development and testing on this project has actually
+# been done. `docker compose up` alone does not start the application --
+# see scripts/run_local.sh for what to run afterwards.
+#
+# No top-level `version:` key: Compose v2 (`docker compose`, not the old
+# standalone `docker-compose`) ignores it and warns on every invocation.
+services:
+  postgres:
+    image: postgres:16
+    # Pinned rather than left to compose's default ("<project>-postgres-1"):
+    # this project already has exactly one dev Postgres, container
+    # ledgerlake-postgres, bound to host port 5432 and holding real data --
+    # every test in this repo talks to it. Naming this service's container
+    # the same thing means there is only ever one candidate container to
+    # reason about, never a second "<project>-postgres-1" quietly bound to
+    # the same port (which would fail to bind anyway) or, worse, bound to a
+    # *different* port and mistaken for the real one. run_local.sh checks
+    # for this exact name before deciding whether to create it or reuse
+    # what's already there -- see that script for the actual conflict
+    # handling; this container_name is what makes that check meaningful.
+    container_name: ledgerlake-postgres
+    environment:
+      # These three must match DATABASE_URL in .env.example
+      # (postgres://ledger:ledger@localhost:5432/ledger) -- migrate.sh and
+      # the Go binaries all connect with these credentials.
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: ledger
+      POSTGRES_DB: ledger
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    # "The container is running" and "Postgres is accepting connections"
+    # are different moments -- initdb runs first. Without this healthcheck
+    # a caller has nothing to poll except a raw TCP connect, which succeeds
+    # while Postgres is still starting up and rejects the query behind it.
+    # scripts/run_local.sh polls this directly with pg_isready; declaring it
+    # here too lets any other compose-aware tooling (or a human running
+    # `docker compose ps`) see readiness the same way.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledger -d ledger"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: ledgerlake-prometheus
+    ports: ["9090:9090"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    # prometheus.yml scrapes cmd/indexer and cmd/api on the *host*, since
+    # both run outside Docker (see this file's top comment). Docker Desktop
+    # (Windows/Mac) resolves host.docker.internal automatically; plain
+    # Linux Docker does not, unless told to map it to the host gateway --
+    # this line makes the same compose file work on both without an
+    # operator having to know which platform they're on.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: ledgerlake-grafana
+    ports: ["3000:3000"]
+    environment:
+      # Local-only default credential. Fine for a throwaway dev instance
+      # nobody exposes beyond localhost; do not carry this into anything
+      # that leaves a laptop.
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    # Ships with no datasource and no dashboard provisioned -- wiring
+    # Prometheus in as a datasource and building the actual dashboards is
+    # Task 17's job, not this one. Log in at http://localhost:3000
+    # (admin/admin) and there is deliberately nothing to look at yet beyond
+    # a blank Grafana instance.
+
+volumes:
+  # Named explicitly (rather than left as "<project>_pgdata") so it shows up
+  # identifiably in `docker volume ls` and can be found and removed on
+  # purpose later -- this only takes effect the first time compose actually
+  # creates the postgres container itself; see the container_name comment
+  # above for the case where an already-existing ledgerlake-postgres
+  # container is reused instead, which keeps whatever volume it already has.
+  pgdata:
+    name: ledgerlake_pgdata

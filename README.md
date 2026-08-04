@@ -11,50 +11,61 @@ in Go on Postgres, validated against real Base L2 reorgs.
 See [docs/superpowers/plans/2026-07-23-blockchain-ledgerlake.md](docs/superpowers/plans/2026-07-23-blockchain-ledgerlake.md)
 for the implementation plan.
 
+## Local development environment
+
+`./scripts/run_local.sh` brings up Postgres, Prometheus, and Grafana via
+Docker Compose (`docker-compose.yml`), waits for Postgres to actually
+accept connections (not a fixed `sleep`), and applies every migration. It
+does **not** start the indexer or the API — there is no Dockerfile in this
+project, and both binaries run on the host, straight out of `go run`,
+which is how all development and testing on this project has actually been
+done. The script prints the exact commands to run them once infrastructure
+is up.
+
+```bash
+cp .env.example .env   # then fill in BASE_WS_URL / BASE_HTTP_URL
+./scripts/run_local.sh
+```
+
 ## Database setup
 
-Apply every migration in `migrations/`, in filename order, before starting
-the indexer.
-
-**On an empty database**, apply all of them:
-
-```bash
-for f in migrations/*.up.sql; do
-  psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f" || exit 1
-done
-```
-
-**On a database that already has some migrations**, apply only the ones it
-is missing — the startup check below names them. Do not re-run the loop
-above: migrations `001` and `002` are not idempotent and abort with
-`relation "swap_events" already exists`, which would stop the loop before
-it reaches the migration you actually need.
+`scripts/migrate.sh` applies every migration under `migrations/` on its
+own, discovering `migrations/*.up.sql` by glob and applying them in sorted
+order — so a migration added later is picked up automatically, with
+nothing here to fall out of date. It reads `DATABASE_URL` from `.env` if
+present, otherwise from the environment.
 
 ```bash
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/003_commit_log_restore.up.sql
-psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/004_views.up.sql
+./scripts/migrate.sh
 ```
 
-**`-v ON_ERROR_STOP=1` is not optional.** Without it psql exits 0 even when
-a migration failed and rolled back, so the exit code alone is no proof the
-schema changed.
+**`-v ON_ERROR_STOP=1` is not optional** (and `migrate.sh` always passes
+it). Without it psql exits 0 even when a migration failed and rolled back,
+so the exit code alone is no proof the schema changed.
 
-There is no migration runner and no `schema_migrations` table yet, so
-nothing records which migrations a database has. The startup check is what
-tells you; applying them is manual.
+Every migration in `migrations/` — `001` through `004` — is safe to
+re-run: `001`, `002`, and `004` use `CREATE TABLE`/`CREATE INDEX IF NOT
+EXISTS`, `003` uses a transactional `DROP CONSTRAINT IF EXISTS` / `ADD
+CONSTRAINT` pair, and every one of them is wrapped in `BEGIN`/`COMMIT` and
+followed by a postcondition check that fails loudly if the guard clause
+silently skipped work that still needed to happen. Running `migrate.sh`
+twice is a clean no-op, not a half-applied database. (`001` and `002` were
+not always like this — see this task's report for the incident that made
+it worth fixing: a setup loop that applied every migration on every run
+worked once and broke the moment it was re-run, aborting on `001` before
+it ever reached the migration the operator actually needed.)
 
-Migrations `003` and `004` are each wrapped in `BEGIN`/`COMMIT`, verify
-their own postcondition, and are safe to re-run. `001` and `002` are
-neither transactional nor re-runnable.
+There is no migration runner and no `schema_migrations` table — nothing
+records which migrations a database has independently of the schema
+itself. The startup check below is what tells you what's missing;
+`migrate.sh` re-applying everything (safely) is how you fix it.
 
 `004` adds `materialized_views` and `view_output` — the registry and
 computed output for the derived read models in `internal/views` (rolling
-volume, spot price, 1-minute OHLC). Unlike `003`, `004` is **not** in
-`store.VerifySchema`'s startup check: `cmd/indexer` never reads or writes
-either table, only a future HTTP query layer will, so gating indexer
-startup on it would refuse a perfectly healthy indexing setup over tables
-it has no use for. See `migrations/004_views.up.sql` and this task's report
-for the reasoning.
+volume, spot price, 1-minute OHLC), and the tables `cmd/api`'s `/views`
+endpoints read and write. `store.VerifySchema` checks for `004` the same
+way it checks for `001`–`003`: both `cmd/indexer` and `cmd/api` refuse to
+start against a database missing it.
 
 The indexer verifies at startup that the schema supports what the build
 needs and refuses to run otherwise, naming the migration to apply:

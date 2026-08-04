@@ -1,0 +1,10 @@
+# Shell scripts must keep LF line endings regardless of a checkout
+# machine's core.autocrlf setting. This repo is developed on Windows
+# (core.autocrlf=true is common there), and Git's default behavior would
+# otherwise check these out with CRLF line endings on a fresh clone --
+# which breaks the `#!/usr/bin/env bash` shebang (bash sees an interpreter
+# name of "bash\r", which does not exist) and silently confuses `set -e` /
+# command substitution throughout the rest of the file. scripts/migrate.sh
+# and scripts/run_local.sh are the first thing a new clone is meant to run;
+# they need to actually be runnable.
+*.sh text eol=lf
