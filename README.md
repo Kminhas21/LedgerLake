@@ -1,74 +1,544 @@
-# MiniEdge Blockchain LedgerLake
+# LedgerLake
 
-Live blockchain event indexer with Delta-Lake-style ACID guarantees.
+An append-only commit log over Postgres with time travel, schema evolution,
+and versioned rollback when the upstream **retroactively rewrites data it
+already delivered**. Written in Go, `database/sql` + pgx, no ORM.
 
-## Architecture (one-line)
+The upstream here is Base L2 and the workload is Uniswap V3 `Swap` events.
+The chain is not the point — it was chosen because it is one of the few
+real, free, continuously-running sources that genuinely rewrites its own
+history, so the correction path can be exercised instead of imagined.
 
-Append-only, versioned transaction log with optimistic concurrency control,
-time-travel queries, and automatic rollback on upstream correction — built
-in Go on Postgres, validated against real Base L2 reorgs.
+**Status:** every subsystem below is implemented and tested against a live
+Postgres. It has **never been run against live Base** — there are no RPC
+credentials in the environment it was built in. See
+[Limitations](#limitations), which is specific about what is proven and how.
 
-See [docs/superpowers/plans/2026-07-23-blockchain-ledgerlake.md](docs/superpowers/plans/2026-07-23-blockchain-ledgerlake.md)
-for the implementation plan.
+---
 
-## Local development environment
+## The idea: a reorg is a retroactive upstream correction
 
-`./scripts/run_local.sh` brings up Postgres, Prometheus, and Grafana via
-Docker Compose (`docker-compose.yml`), waits for Postgres to actually
-accept connections (not a fixed `sleep`), and applies every migration. It
-does **not** start the indexer or the API — there is no Dockerfile in this
-project, and both binaries run on the host, straight out of `go run`,
-which is how all development and testing on this project has actually been
-done. The script prints the exact commands to run them once infrastructure
-is up.
+Every data platform has this problem. A vendor restates last week's
+numbers. A partner re-sends a corrected file. An upstream job backfills a
+window you already published from. The data you committed was correct when
+you committed it, and is wrong now, and nothing about the rows themselves
+tells you which ones changed.
+
+The common answer is to drop the partition and rebuild. That works and
+throws away the one thing an auditor actually wants: *what did we believe,
+when did we stop believing it, and what did we do about it.*
+
+A blockchain reorganization is that same event, on a source that produces it
+on its own schedule and signs every version of the truth. Block 100 was
+canonical; five seconds later the chain says a different block 100 won and
+everything built on the old one never happened.
+
+LedgerLake versions the correction instead of erasing it:
+
+| Upstream correction | LedgerLake |
+|---|---|
+| Rows that were true are now false | `swap_events.status` flips `canonical` → `orphaned`. The row is never deleted. |
+| The correction is itself an event | One `commit_log` row, `operation='rollback'`, with the affected block range and row count — written in the **same transaction** as the relabelling. |
+| The correction can be un-corrected | Chains do return to an abandoned fork. Re-delivery of a block hash flips its rows back and writes `operation='restore'` — deliberately *not* an `append`, because those rows already existed. |
+| Derived tables are now stale | View output windows overlapping the reorged range are deleted in that same transaction. They are left absent rather than backfilled with a guess. |
+| Some data must never be corrected | Rows marked `finalized` are excluded from every `status` write by a DML predicate on the statement itself, not by a check-then-act guard. (Nothing promotes rows *to* `finalized` yet — see [Limitations](#limitations).) |
+
+Rows orphaned and later restored are the case that breaks naive designs, and
+it is the case that gets the most test coverage here.
+
+---
+
+## Architecture
+
+```
+   Base L2                                  Base L2
+   WebSocket (newHeads)                     HTTP (getBlockByHash / getLogs / getBlockByNumber)
+        │                                        │
+        ▼                                        │
+   ┌──────────────────────┐                      │
+   │ chain.Ingestor       │ head loop            │
+   │  verifies chain id   │ gap backfill         │
+   │  8453 at startup     │                      │
+   └──────────┬───────────┘                      │
+              │ Block + decoded Swap logs        │
+              ▼                                  │
+   ┌──────────────────────┐  BlockByHash — by    │
+   │ chain.ReorgDetector  │◄─ *hash*, never by ──┘
+   │  ring of last N      │  height. A height is
+   │  blocks              │  not a stable id near
+   │  two-pointer walk    │  the tip; a hash is.
+   └──────────┬───────────┘
+              │ nil  |  ReorgEvent{OldTip, NewTip, CommonAncestor, Depth}
+              ▼
+   ┌────────────────────────────────────────────────────────┐
+   │ chain.Pipeline - ONE Postgres transaction per head      │
+   │   MarkOrphaned(ancestor+1 .. oldTip)                    │
+   │   RecordCommit('rollback', range, n)                    │
+   │   InvalidateAllOverlapping(range)  -> view_output       │
+   │   AppendBlock + AppendSwapEvent(...)                    │
+   │   RecordCommit('restore'|'append', n)                   │
+   └──────────┬─────────────────────────────────────────────┘
+              ▼
+        ┌─────────────────────────────────────────────┐
+        │ Postgres                                    │
+        │   swap_events  append-only; `status` is the │
+        │                only mutable label           │
+        │   commit_log   append-only; never UPDATEd   │
+        │   blocks, materialized_views, view_output   │
+        └─────────────────┬───────────────────────────┘
+                          │ read-only
+                          ▼
+        ┌─────────────────────────────────────────────┐
+        │ cmd/api :8080   query.Parse → query.Execute │
+        │                 control.Promote / Rollback  │
+        └─────────────────────────────────────────────┘
+```
+
+Two binaries. `cmd/indexer` is the only writer of `swap_events`, `blocks`
+and `commit_log`. `cmd/api` never opens a write transaction against any of
+them; the only thing it writes is view rollout state.
+
+---
+
+## The commit log
+
+```sql
+CREATE TABLE commit_log (
+  version_id          BIGSERIAL PRIMARY KEY,
+  table_name          TEXT        NOT NULL,
+  operation           TEXT        NOT NULL
+                        CHECK (operation IN ('append','rollback','restore','schema_change')),
+  block_range_start   BIGINT,
+  block_range_end     BIGINT,
+  affected_row_count  INT         NOT NULL DEFAULT 0,
+  parent_version_id   BIGINT REFERENCES commit_log(version_id),
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+```
+
+Rows are never modified after insert. Replaying them in `version_id` order
+reconstructs the write history of a table.
+
+`restore` exists because of migration `003`, and it is the interesting one.
+A reorg orphans a fork's rows; if the chain later returns to that fork,
+those *exact* rows (same `block_hash`, same `log_index`) become canonical
+again. That is a real change and needs a version — but it is not an append,
+because the rows already existed. Recording it as one makes any replay that
+reconstructs appended-row counts double-count them.
+
+**The invariant the log actually guarantees:**
+
+```
+Σ append + Σ restore − Σ rollback  ==  count(*) WHERE status = 'canonical'
+```
+
+`internal/chain/pipeline_test.go`'s
+`TestPipeline_CommitLogReplaysToTrueStateAcrossAReAdoption` drives the whole
+shape against a live Postgres — five blocks, a reorg orphaning two, a crash,
+then the original chain winning so those two heights come back under the
+very hashes that were orphaned — and asserts the operation sequence and the
+reconstructed count:
+
+```go
+assert.Equal(t, []string{
+    "append", "append", "append", "append", "append",
+    "rollback", "append",          // reorg, then the losing fork's tip
+    "rollback", "restore", "restore", "append",   // restart discard, re-adoption, new height
+}, ops)
+// replaying commit_log must reconstruct the canonical row count the table actually holds
+assert.Equal(t, actual, replayed)
+```
+
+**Replay is count-granular, not per-row.** `commit_log` carries block
+*ranges* and row *counts*, never row identities. With three competing block
+hashes at one height, `rollback [4,5] n=2` names neither which two rows nor
+how the two split across the heights. Per-row reconstruction would need row
+identities in the log; this schema does not have them, which is exactly why
+time travel reads `swap_events.status` directly rather than deriving it from
+the log.
+
+---
+
+## Time travel — and precisely what it is not
+
+```
+GET /events/{as_of_block}
+POST /query  {"sql": "SELECT ... FROM swap_events AS OF 12345"}
+```
+
+`AS OF N` returns **the canonical chain as it stands now, truncated at
+height N.** It does not reconstruct what the table looked like when N was
+the tip.
+
+If a row was canonical at height N, and a reorg has since orphaned it, `AS
+OF N` will **not** show it — the query reads `status` as it is today, and
+today the chain says that row lost.
+
+That is a different question from Delta Lake's `VERSION AS OF` or a
+database's `AS OF SYSTEM TIME`, and it is a different question deliberately.
+Per-row reconstruction from the commit log is *impossible* with this schema,
+not merely unimplemented — see the count-granularity note above, and the doc
+comment on `Store.TableAsOfBlock` in `internal/store/time_travel.go`, which
+is where the reasoning lives. Claiming otherwise would be the one kind of
+wrong answer this codebase works hardest to avoid: a confident one.
+
+`AS OF 0` therefore returns no rows, and is not the same query as one with
+no `AS OF` clause.
+
+---
+
+## Schema evolution
+
+`Store.AddColumn` widens a table by one nullable column and writes a
+`schema_change` version into the same commit log as the data changes, in the
+same transaction:
+
+```go
+version, added, err := s.AddColumn(ctx, tx, "swap_events", "usd_value", "NUMERIC")
+```
+
+Three decisions worth naming:
+
+- **Identifiers cannot be bind parameters.** `$1` binds a *value*; Postgres
+  cannot splice one into a statement's structure, and `ALTER TABLE $1` is not
+  legal SQL. So identifiers must be interpolated as text — which means the
+  only real defense is a character allowlist on names (`isSafeIdent`) plus a
+  fixed type table whose *own* string is emitted, never the caller's. The
+  query layer hits the same wall for column names and answers it the same
+  way: validate against the catalog, emit the catalog's spelling.
+- **Every added column is nullable, by construction.** `ADD COLUMN ... NOT
+  NULL` with no default fails against a non-empty table. The allowed-types
+  map contains bare type names only, so `NOT NULL`/`DEFAULT`/`CHECK` cannot
+  be smuggled through.
+- **A duplicate call is not a second version.** Adding a column that already
+  exists returns `(0, false, nil)` and writes no `commit_log` row. A version
+  must correspond to a real change.
+
+The query layer reads the column list from `information_schema` rather than
+hardcoding it, so a column added at runtime is immediately selectable —
+including through `SELECT *`, which re-reads the catalog unconditionally
+rather than trusting its cache. A stale cache there would silently return 17
+of 18 columns, which is the same defect as truncating a result set, one axis
+over.
+
+---
+
+## Reorg handling
+
+`ReorgDetector` keeps a bounded ring of recent blocks and looks for two
+directly observable conflicts: a *different* block already recorded at the
+arriving block's height, or a parent-hash mismatch one height below. Neither
+says how deep the reorg goes, so `findCommonAncestor` does a two-pointer
+walk — the same shape go-ethereum's `core/blockchain.go` uses — reducing
+both chains to a common height and stepping back in lockstep until the
+hashes match.
+
+The property that makes it trustworthy: **both pointers move by following a
+parent link, never by looking up a height.** The new chain descends via
+`BlockByHash` on the hash it currently holds; the old chain descends through
+the ring's own `parent_hash` fields. Every hash in the walk is reachable
+from the arriving block by a chain of parent links, so a node with a stale
+or divergent view cannot slip a foreign block into it — either it has the
+exact block asked for, or the fetch fails loudly. Each fetched block is
+re-checked against what was asked for (hash matches, height matches) before
+it is used.
+
+Sentinel errors, so callers separate failure modes with `errors.Is` rather
+than by matching message text — and they need genuinely different responses:
+
+| Sentinel | Meaning | Pipeline response |
+|---|---|---|
+| `ErrChainGap` | Advisory. Nothing recorded at the parent height, so continuity is unverified. Normal after a WebSocket reconnect. | Log and continue; the block is still recorded. |
+| `ErrNoCommonAncestor` | The fork is deeper than the lookback window, or history has a hole below the fork point. | **Halt.** Orphaning a guessed range corrupts the index in a way nothing downstream could detect. |
+| `ErrFetchBlock` | The node failed, or its answer failed a provenance check. | Retryable — the detector rejected the block before touching its ring. |
+| `ErrStaleBlock` | A block fetched *by height* during gap backfill contradicts what the block above it already names as its parent — a lagging peer answering from a fork it has not yet abandoned. | Retryable, and nothing is recorded or consumed. Splicing two forks into one apparent chain is the failure this prevents. |
+
+`REORG_LOOKBACK` (default 64) is what bounds this: a reorg reaching further
+back than the retained history halts the pipeline rather than guessing.
+Halting is a latched state; a restart recovers from the store, not from
+replaying the head.
+
+**Crash recovery** resumes from `ResumePoint` — the top of the *contiguous*
+run of blocks — not from `MAX(block_number)`. A committed reorg rollback
+deletes the abandoned fork's `blocks` rows and writes the new fork's block
+in the same transaction, so a crash right afterwards leaves history looking
+like `1,2,3,_,5'`. Resuming from the maximum steps straight over the hole
+and never fetches 4 again — a permanent gap nothing downstream could detect.
+
+### What this is proven by
+
+Against a live Postgres, driven by a scripted RPC fake: crash before the
+reorg commit, crash after it, an interrupted backfill, a second competing
+fork after a crash, the original chain winning after a crash, a reorg
+reaching a finalized row, a deep reorg re-ingesting a whole fork, and a
+concurrent finalizer racing the orphaning. 257 tests across 8 packages; all
+pass.
+
+**No real Base reorg has ever been observed by this code.** The correctness
+argument is: the state machine is exercised over every ordering that
+matters, against real Postgres transactions, real `READ COMMITTED` semantics
+and real constraint enforcement — with a fake in exactly one place, the RPC
+node.
+
+---
+
+## Concurrency control
+
+Worth being precise, because "OCC" gets used loosely:
+
+- **Ingestion is single-writer.** `cmd/indexer` is the only process that
+  writes `swap_events`, `blocks` and `commit_log`. Transactions run at
+  `READ COMMITTED` because what the invariants need is *atomicity* — the
+  orphaning and the version row that describes it commit together or not at
+  all — not isolation from writers that do not exist.
+- **Guards are DML predicates, not check-then-act.** `MarkOrphaned` carries
+  `AND confidence <> 'finalized'` on the `UPDATE` itself, so a row finalized
+  between the upfront check and the write is structurally excluded rather
+  than merely unlikely to be hit. It then re-counts after the writes and
+  aborts if anything changed, because being silently *skipped* is not the
+  same as being handled. This pattern replaced a check-then-act version that
+  was proven racy under `READ COMMITTED`.
+- **View rollout uses compare-and-swap.** `control.Promote`/`Rollback` read
+  the current status, decide legality, then `UPDATE ... WHERE status = <the
+  status just read>`. Zero rows matched means another writer got there
+  first, and that is reported as `ErrLostRace` rather than clobbered.
+
+What is *not* here: multi-writer version-conflict detection on the commit
+log itself — a second writer reading version N, writing N+1, and aborting on
+conflict. There is one writer, so there is nothing to conflict with. The
+`parent_version_id` column exists for it and is currently always NULL.
+
+---
+
+## The view control plane
+
+Materialized view *definitions* are versioned and rolled out through a
+canary lifecycle, with the state graph encoded as a table rather than a
+chain of `if`s:
+
+```
+canary ──► canary | promoting | live | rolled_back
+promoting ──► promoting | live | rolled_back
+live ──► live | rolled_back
+rolled_back ──► (nothing — terminal, not even itself)
+```
+
+Bands: `pct <= 10` is `canary`, `pct >= 100` is `live`, between is
+`promoting`. Percentage moves forward only. `rolled_back` is terminal
+because a rollout history where "we rolled this back because it was wrong"
+can later say `live` again is a history nobody can trust; recovery is to fix
+the definition and register a new version. `rollback_reason` is required and
+persisted — a rollback with no recorded cause is useless as an audit trail.
+
+Rollout state lives in Postgres and nowhere else. An earlier design held it
+in a mutexed struct beside the database, which is not a cache but a second
+source of truth: it starts every process at canary/10% regardless of what
+the database says, and a restart silently forgets every rollout decision.
+
+---
+
+## HTTP API
+
+`cmd/api`, default `:8080`. No auth — this is a local-first project; a real
+deployment puts it behind whatever the environment already provides.
+
+```
+GET  /health                      liveness (does not touch the DB, on purpose)
+GET  /metrics                     Prometheus — API-side collectors only, see below
+GET  /events                      most recent canonical swaps, newest first (cap 100)
+GET  /events/{as_of_block}        canonical chain truncated at a height
+GET  /tables/{name}               row count + latest commit_log entry
+GET  /reorgs                      commit_log rows a reorg produced (rollback/restore)
+GET  /views                       every registered view version and its rollout state
+GET  /views/{name}/output?version=N   computed windows for one version
+POST /views/{name}/promote        advance a version's rollout percentage
+POST /views/{name}/rollback       retire a version, reason required
+POST /query                       one read-only SELECT against swap_events
+```
+
+Every non-2xx is `{"error": "..."}` with a matching status. 4xx messages are
+written to be shown to a caller; 5xx is always the fixed string `internal
+server error`, with the real cause logged server-side — a database outage or
+a leaked DSN can never surface in a response body.
+
+> The responses below were captured from a real run of `cmd/api` against a
+> local Postgres holding only test-suite fixtures. Hashes like
+> `0xblock1-canonical-0` are fixtures, not chain data; JSON is wrapped for
+> width but otherwise verbatim. This system has never been pointed at live
+> Base.
+
+```console
+$ curl -s localhost:8080/events
+[{"amount0":"1000","amount1":"-400","block_hash":"0xblock1-canonical-0",
+  "block_number":1,"block_timestamp":"2024-06-01T08:00:00-04:00","id":1,
+  "log_index":0,"pool_address":"0xd0b53d9277642d899df5c87a3966a349a798f224",
+  "sqrt_price_x96":"79228162514264337593543950336","tick":0,"tx_hash":"0xtx1-0"}]
+
+$ curl -s localhost:8080/events/0        # truncated below the first block
+[]
+
+$ curl -s localhost:8080/tables/swap_events
+{"table":"swap_events","row_count":1}
+
+$ curl -s localhost:8080/reorgs
+[]
+```
+
+The query layer is a hand-written recursive-descent parser over one
+statement shape:
+
+```
+SELECT <cols | *> FROM swap_events [WHERE <col> <op> <lit> [AND ...]] [AS OF <block>]
+```
+
+No `OR`, no parens, no `ORDER BY`, no joins, no aggregates — results always
+come back ordered by `(block_number, log_index)`, the only ordering this
+table is ever read in. Literals are always bound; identifiers are always
+validated against the live catalog and re-emitted in the catalog's own
+spelling.
+
+```console
+$ curl -s -XPOST localhost:8080/query -H 'Content-Type: application/json' \
+    -d '{"sql":"SELECT block_number, tick, amount0 FROM swap_events WHERE block_number >= 1 AS OF 100"}'
+[{"amount0":"1000","block_number":1,"tick":0}]
+
+$ curl -s -XPOST localhost:8080/query -H 'Content-Type: application/json' \
+    -d '{"sql":"DELETE FROM swap_events"}'
+{"error":"query: expected SELECT, found \"DELETE\" at offset 0"}          # 400
+
+$ curl -s -XPOST localhost:8080/query -H 'Content-Type: application/json' \
+    -d '{"sql":"SELECT nope FROM swap_events"}'
+{"error":"query: invalid query: query: unknown column \"nope\" in the SELECT list;
+ swap_events has: id, block_number, block_hash, parent_hash, log_index, tx_hash,
+ pool_address, sender, amount0, amount1, sqrt_price_x96, tick, liquidity,
+ block_timestamp, ingested_at, confidence, status"}                       # 400
+```
+
+An unrecognised column is an error, never a silent substitution. `WHERE
+nonexistent_column = 'x'` quietly becoming `WHERE block_number = 'x'` is a
+wrong answer returned with total confidence, which is strictly worse than a
+failure. Same reasoning behind the `MaxRows` cap being an error rather than
+a truncation: a silently shortened result set is indistinguishable, to the
+caller, from a complete one.
+
+Control plane, end to end — starting from a registered `ohlc_1m` v2 sitting
+at canary/10%. Every request below carries `-H 'Content-Type:
+application/json'`, elided for width:
+
+```console
+$ curl -s -XPOST localhost:8080/views/ohlc_1m/promote -d '{"version":2,"rollout_pct":50}'
+{"rollout_pct":50,"status":"promoting","version":2,"view_name":"ohlc_1m"}
+
+$ curl -s -XPOST localhost:8080/views/ohlc_1m/promote -d '{"version":2,"rollout_pct":25}'
+{"error":"control: promote ohlc_1m v2: rollout percentage must increase
+ (currently 50%, requested 25%): control: illegal transition"}            # 409
+
+$ curl -s -XPOST localhost:8080/views/ohlc_1m/rollback \
+    -d '{"version":2,"reason":"p99 regression on the 1m bucket"}'
+{"reason":"p99 regression on the 1m bucket","status":"rolled_back","version":2,"view_name":"ohlc_1m"}
+
+$ curl -s -XPOST localhost:8080/views/ohlc_1m/promote -d '{"version":2,"rollout_pct":100}'
+{"error":"control: promote ohlc_1m v2: control: rolled_back -> live: control: illegal transition"}  # 409
+```
+
+---
+
+## Metrics: two processes, two registries
+
+There is no single endpoint with all of them. Scraping only `:8080` shows
+half the system.
+
+**`cmd/api` on `HTTP_ADDR` (default `:8080`), `GET /metrics`:**
+
+```
+ledgerlake_commit_log_size                              gauge   rows in commit_log
+ledgerlake_view_rollout_pct{view_name=,version=}        gauge   current rollout %
+```
+
+`ledgerlake_view_rollout_pct` is *absent* rather than zero once a version is
+rolled back — an absent series and a 0% rollout are different facts:
+
+```console
+$ curl -s localhost:8080/metrics | grep ledgerlake_view_rollout
+ledgerlake_view_rollout_pct{version="3",view_name="ohlc_1m"} 100
+
+$ curl -s -XPOST localhost:8080/views/ohlc_1m/rollback -d '{"version":3,"reason":"demo"}' >/dev/null
+$ curl -s localhost:8080/metrics | grep ledgerlake_view_rollout
+$                                                         # gone, not 0
+```
+
+**`cmd/indexer` on `METRICS_ADDR` (default `:9100`), `GET /metrics`:**
+
+```
+ledgerlake_reorgs_detected_total{depth_bucket=}          counter
+ledgerlake_rows_orphaned_total                           counter
+ledgerlake_ingestion_lag_blocks                          gauge
+```
+
+`cmd/indexer` runs no HTTP server otherwise, so this listener is the only
+way its metrics are scrapable. A bind failure there is logged loudly and
+ingestion continues — instrumentation never gains the power to stop the
+indexer. Reorg counters are incremented only *after* the transaction
+commits, never inside it, so a rolled-back write is never counted.
+
+`prometheus.yml` in the repo root scrapes both targets. The `:8080`
+exposition above was captured from a running process; the `:9100` names come
+from `internal/metrics` and its tests — `cmd/indexer` refuses to start
+without RPC credentials, so that listener has never been scraped here.
+
+---
+
+## Running it locally
+
+Go 1.26.5+, Docker, and a Base mainnet RPC key.
 
 ```bash
-cp .env.example .env   # then fill in BASE_WS_URL / BASE_HTTP_URL
+cp .env.example .env      # then fill in BASE_WS_URL / BASE_HTTP_URL
 ./scripts/run_local.sh
 ```
 
-## Database setup
+`scripts/run_local.sh` brings up the supporting services from
+`docker-compose.yml` (Postgres, plus Prometheus and Grafana — see
+[Limitations](#limitations) #8), waits for Postgres to actually accept
+connections by polling `pg_isready` rather than sleeping a guessed number of
+seconds, runs `scripts/migrate.sh`, and prints the commands to start the
+binaries. If a `ledgerlake-postgres` container already exists it reuses it
+rather than letting compose create a rival under the same name.
 
-`scripts/migrate.sh` applies every migration under `migrations/` on its
-own, discovering `migrations/*.up.sql` by glob and applying them in sorted
-order — so a migration added later is picked up automatically, with
-nothing here to fall out of date. It reads `DATABASE_URL` from `.env` if
-present, otherwise from the environment.
+It does **not** start the application. There is no Dockerfile in this
+project — both binaries run on the host out of `go run`, which is how all
+development and testing has actually been done, and the script says so
+rather than letting `docker compose up` imply otherwise.
 
 ```bash
-./scripts/migrate.sh
+set -a; source .env; set +a
+
+go run ./cmd/api        # :8080
+go run ./cmd/indexer    # :9100 metrics; needs the RPC URLs
 ```
 
-**`-v ON_ERROR_STOP=1` is not optional** (and `migrate.sh` always passes
-it). Without it psql exits 0 even when a migration failed and rolled back,
-so the exit code alone is no proof the schema changed.
+Missing configuration fails at startup, by name:
 
-Every migration in `migrations/` — `001` through `004` — is safe to
-re-run: `001`, `002`, and `004` use `CREATE TABLE`/`CREATE INDEX IF NOT
-EXISTS`, `003` uses a transactional `DROP CONSTRAINT IF EXISTS` / `ADD
-CONSTRAINT` pair, and every one of them is wrapped in `BEGIN`/`COMMIT` and
-followed by a postcondition check that fails loudly if the guard clause
-silently skipped work that still needed to happen. Running `migrate.sh`
-twice is a clean no-op, not a half-applied database. (`001` and `002` were
-not always like this — see this task's report for the incident that made
-it worth fixing: a setup loop that applied every migration on every run
-worked once and broke the moment it was re-run, aborting on `001` before
-it ever reached the migration the operator actually needed.)
+```console
+$ go run ./cmd/indexer          # DATABASE_URL set, RPC URLs not
+{"time":"…","level":"ERROR","msg":"indexer exited","err":"BASE_WS_URL is required"}
+exit status 1
+```
 
-There is no migration runner and no `schema_migrations` table — nothing
-records which migrations a database has independently of the schema
-itself. The startup check below is what tells you what's missing;
-`migrate.sh` re-applying everything (safely) is how you fix it.
+**Migrations.** `scripts/migrate.sh` discovers `migrations/*.up.sql` by glob
+and applies them in sorted order, so a migration added later is picked up
+without editing the script. Every migration is wrapped in `BEGIN`/`COMMIT`,
+guarded with `IF NOT EXISTS` (or a transactional drop/add pair), and
+followed by a **postcondition check that fails loudly if the guard silently
+skipped work that still needed doing** — `IF NOT EXISTS` reporting success
+over a table with the wrong shape is exactly how a migrated-looking database
+turns out not to be one. Re-running is a clean no-op.
 
-`004` adds `materialized_views` and `view_output` — the registry and
-computed output for the derived read models in `internal/views` (rolling
-volume, spot price, 1-minute OHLC), and the tables `cmd/api`'s `/views`
-endpoints read and write. `store.VerifySchema` checks for `004` the same
-way it checks for `001`–`003`: both `cmd/indexer` and `cmd/api` refuse to
-start against a database missing it.
+`-v ON_ERROR_STOP=1` is not optional, and `migrate.sh` always passes it:
+without it `psql` exits 0 even when a migration failed and rolled back.
 
-The indexer verifies at startup that the schema supports what the build
-needs and refuses to run otherwise, naming the migration to apply:
+Both binaries verify the schema at startup and refuse to run against a
+database missing a migration, naming the file to apply:
 
 ```
 store: database schema is missing a required migration: this build needs
@@ -77,20 +547,130 @@ commit_log.operation to accept 'restore', which migration
     psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f migrations/003_commit_log_restore.up.sql
 ```
 
-That check exists because the failure it replaces is so much worse. A
-database missing `003` indexes happily until the first reorg that re-adopts
-an orphaned block, then halts with "reorg could not be persisted and cannot
-be replayed" — a message pointing at the chain rather than at the migration
-nobody ran, and a halt that restarting cannot clear.
+That check exists because the failure it replaces is much worse: a database
+missing `003` indexes happily until the first reorg that re-adopts an
+orphaned block, then halts with "reorg could not be persisted and cannot be
+replayed" — pointing at the chain rather than at the migration nobody ran.
 
-## Tests
+### Tests
 
 ```bash
 export TEST_DATABASE_URL="postgres://ledger:ledger@localhost:5432/ledger?sslmode=disable"
-go test ./...
+go test -p 1 ./...
 ```
 
-Live-database tests skip cleanly when `TEST_DATABASE_URL` is unset. They run
-against the same database across packages and serialize with a Postgres
-advisory lock (`internal/testdb`), so plain `go test ./...` is correct — no
-`-p 1` needed.
+Most of the interesting tests need a real Postgres and skip cleanly when
+`TEST_DATABASE_URL` is unset. Packages share one database and serialize on a
+Postgres advisory lock (`internal/testdb`), so `-p 1` keeps the run readable
+rather than having packages block each other.
+
+---
+
+## Configuration
+
+All configuration is environment variables; the only config file in the repo
+is `.env.example`.
+
+**`cmd/indexer`**
+
+| Variable | Required | Default | Notes |
+|---|---|---|---|
+| `DATABASE_URL` | yes | — | Postgres DSN |
+| `BASE_WS_URL` | yes | — | WebSocket RPC |
+| `BASE_HTTP_URL` | yes | — | HTTP RPC |
+| `POOL_ADDRESS` | no | WETH/USDC 0.05% pool | `0xd0b5…f224` |
+| `REORG_LOOKBACK` | no | `64` | Blocks of history retained for ancestor resolution |
+| `METRICS_ADDR` | no | `:9100` | Prometheus listener |
+
+**`cmd/api`**
+
+| Variable | Required | Default |
+|---|---|---|
+| `DATABASE_URL` | yes | — |
+| `HTTP_ADDR` | no | `:8080` |
+
+**Why two RPC URLs.** HTTP is request/response and cannot push. Following
+the chain means subscribing to `newHeads`, which needs the WebSocket. The
+HTTP endpoint answers point queries: fetch block N, fetch logs in a range,
+and — during a reorg — walk back by hash. Alchemy's free tier gives both a
+`wss://` and an `https://` URL for Base mainnet in one key (Infura,
+QuickNode and others work the same way).
+
+**`REORG_LOOKBACK` is the consequential knob.** It bounds how deep a reorg
+can be before the pipeline halts rather than guessing. Base reorgs are
+shallow — a handful of blocks — so 64 is generous headroom. Lowering it
+trades that safety margin for less retained history per check; raising it
+costs one `BlockByHash` round trip per extra step, only during an actual
+reorg.
+
+The indexer verifies it is talking to chain id 8453 against the live
+connection at startup, which is why there is no `CHAIN_ID` variable: a check
+against the node itself cannot be fooled by a stale config value.
+
+---
+
+## Limitations
+
+Stated plainly, because the claims above are only worth anything if this
+section is honest.
+
+1. **This has never run against live Base.** No RPC credentials existed in
+   the environment it was built in. `chain.Client.Logs()` and the `newHeads`
+   subscription have never executed against a real node —
+   `internal/chain.TestNew_Succeeds` has skipped in every run since it was
+   written. The client's log-decoding and conversion logic is unit-tested;
+   its behaviour against a real node is not.
+2. **No real reorg has ever been observed by this code.** Reorg handling is
+   proven against a live Postgres with a scripted RPC fake, across crash
+   recovery, competing forks, and an original-chain-wins re-adoption. That
+   is a strong claim and a different one from "validated in production."
+3. **`AS OF` is not `VERSION AS OF`.** It truncates the current canonical
+   chain at a height. A row orphaned by a later reorg does not reappear. See
+   the time-travel section — this is a schema-level limit, not a to-do.
+4. **Replay is count-granular.** The invariant holds; per-row reconstruction
+   from the log is impossible with this schema.
+5. **Confidence tiers are defined and enforced, but nothing promotes them.**
+   `unsafe`/`safe`/`finalized` exist on `swap_events` and `blocks`, and
+   `finalized` rows are structurally immune to every `status` write. But no
+   production code ever advances a row past `unsafe` — the promoter that
+   would bury blocks as the chain moves on is not written. The guards are
+   real; today they guard a state nothing reaches.
+6. **`view_output` is invalidated but never populated.** Reorg invalidation
+   deletes overlapping windows in the reorg's own transaction. No refresh
+   job writes windows, so `GET /views/{name}/output` returns `[]` in
+   practice. The view math (rolling volume, spot price from `sqrtPriceX96`,
+   1-minute OHLC) exists in `internal/views` and computes from `swap_events`
+   on demand.
+7. **`parent_version_id` is always NULL.** The column is in the schema for
+   an explicit version-lineage link; no writer sets it.
+8. **Prometheus and Grafana have never successfully started here.** Both are
+   defined in `docker-compose.yml` and `prometheus.yml` targets both
+   processes, but image pulls failed in this environment and neither has
+   been seen running. The metric definitions and the `/metrics` endpoints
+   are tested; the dashboards are not.
+9. **No k3s manifests and no Grafana dashboards exist.** They were scoped as
+   stretch work and were not started. There is no `deploy/` directory.
+10. **Single pool, single chain, no auth, no pagination beyond the row cap.**
+    All deliberate scope choices for a project meant to demonstrate the
+    ledger semantics rather than operate a service.
+
+---
+
+## Where to look
+
+The doc comments are the design document; they carry the reasoning, the
+rejected alternatives, and in several cases the specific bug that motivated
+the current shape.
+
+| File | What it decides |
+|---|---|
+| `internal/store/time_travel.go` | Why `AS OF` cannot be `VERSION AS OF` with this schema |
+| `internal/store/swap_events.go` | The four commit-log operations; why a restore is not an append |
+| `internal/store/reorg_store.go` | Orphaning under a concurrent finalizer; why `ResumePoint` ≠ `MAX(block_number)` |
+| `internal/chain/reorg.go` | Two-pointer ancestor walk, fetch-by-hash, the four sentinels |
+| `internal/chain/pipeline.go` | One transaction per head; why a `ReorgEvent` is once-only |
+| `internal/query/executor.go` | Why identifiers cannot be bind parameters, and what that forces |
+| `internal/views/price.go` | `sqrtPriceX96` math; token ordering derived, not assumed |
+| `internal/control/control_plane.go` | The rollout transition table and every gap in it |
+| `migrations/` | Schema, with postcondition checks on every migration |
+| `docs/superpowers/plans/2026-07-23-blockchain-ledgerlake.md` | The plan and its amended global invariants |
