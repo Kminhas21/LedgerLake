@@ -41,7 +41,7 @@ LedgerLake versions the correction instead of erasing it:
 | The correction is itself an event | One `commit_log` row, `operation='rollback'`, with the affected block range and row count — written in the **same transaction** as the relabelling. |
 | The correction can be un-corrected | Chains do return to an abandoned fork. Re-delivery of a block hash flips its rows back and writes `operation='restore'` — deliberately *not* an `append`, because those rows already existed. |
 | Derived tables are now stale | View output windows overlapping the reorged range are deleted in that same transaction. They are left absent rather than backfilled with a guess. |
-| Some data must never be corrected | Rows marked `finalized` are excluded from every `status` write by a DML predicate on the statement itself, not by a check-then-act guard. (Nothing promotes rows *to* `finalized` yet — see [Limitations](#limitations).) |
+| Some data must never be corrected | Rows marked `finalized` are excluded from every `status` write by a DML predicate on the statement itself, not by a check-then-act guard. A row reaches `finalized` by a periodic promoter driven off the connected node's own tags — see [Confidence tier promotion](#confidence-tier-promotion). |
 
 Rows orphaned and later restored are the case that breaks naive designs, and
 it is the case that gets the most test coverage here.
@@ -282,6 +282,62 @@ node.
 
 ---
 
+## Confidence tier promotion
+
+`unsafe → safe → finalized` is not just a label on `swap_events` and
+`blocks`; it is what makes `finalized` mean something. Nothing about the
+schema promotes a row on its own — something has to look at the chain and
+decide, and that is `internal/chain.ConfidencePromoter`, driven by
+`cmd/indexer` on its own timer (`PROMOTION_INTERVAL`, default `1m`).
+
+**Driven by the node's own watermarks, not a confirmation count.** Each
+pass calls `eth_getBlockByNumber` with the literal tags `"safe"` and
+`"finalized"` (`Client.BlockByTag`) rather than computing "N blocks behind
+the tip." Those tags are the connected node's own statement about what it
+will not reorg — the honest signal to defer to, instead of this codebase
+guessing at someone else's consensus. If a node cannot answer a tag —
+unsupported, or the chain has produced nothing for it yet — `BlockByTag`
+returns `ErrTagUnsupported` and the whole pass fails: no fallback to a
+hardcoded depth, no promoting against whichever tag happened to resolve.
+The failure is logged and the next tick retries with fresh values.
+
+**One transaction, both tables, monotonic.** `store.PromoteConfidence`
+advances `blocks` and `swap_events` for the same height range in a single
+transaction, so the two can never disagree about a height's confidence. A
+row only ever moves up a tier — `confidence <> 'finalized'` and
+`confidence NOT IN ('safe','finalized')` guard the two `UPDATE`s the same
+way `MarkOrphaned`'s own predicate does, so a node briefly reporting a
+stale, lower tag can only no-op against data already promoted past it,
+never pull it back down. Only `status = 'canonical'` rows in `swap_events`
+are eligible; `blocks` needs no equivalent filter because `MarkOrphaned`
+deletes an orphaned height's row outright rather than relabelling it.
+
+**Never fatal to ingestion.** Promotion runs in its own goroutine against
+its own timer inside `cmd/indexer`, stopped by the same `context.Context`
+cancellation as the metrics listener. A failed pass — an RPC error, a
+database error — is logged and the loop keeps ticking; it can never stop
+`ix.Run`. Ingestion is the critical path here, promotion is catch-up work.
+
+**What this makes live for the first time:** `MarkOrphaned`'s refusal to
+touch a finalized row (`ErrFinalizedInRange`) was, before this, a guard
+protecting a state nothing ever reached — every row stayed `unsafe`
+forever. It is reachable now. A reorg deep enough to reach genuinely
+finalized data is a correct, loud halt (`Pipeline.Resume` already handles
+this exact case — see the crash-recovery tests), not a bug this task had to
+work around.
+
+**Not verified against a live Base node.** Base is an OP-Stack chain and
+both tags are documented as supported by op-geth/op-node, but there were no
+RPC credentials in this environment (see [Limitations](#limitations) #1),
+so that claim has not been checked here. What is tested, against a live
+Postgres: the tier boundary is exact at both watermarks, a finalized row
+survives a later pass reporting a lower watermark, an orphaned row is never
+promoted at any tier, the two tables agree after a pass, a failing pass
+does not stop later ticks, and the tag-unsupported path fails with a
+distinguishable error rather than silently substituting anything.
+
+---
+
 ## Concurrency control
 
 Worth being precise, because "OCC" gets used loosely:
@@ -473,13 +529,19 @@ $                                                         # gone, not 0
 ledgerlake_reorgs_detected_total{depth_bucket=}          counter
 ledgerlake_rows_orphaned_total                           counter
 ledgerlake_ingestion_lag_blocks                          gauge
+ledgerlake_confidence_safe_height                        gauge
+ledgerlake_confidence_finalized_height                   gauge
 ```
 
 `cmd/indexer` runs no HTTP server otherwise, so this listener is the only
 way its metrics are scrapable. A bind failure there is logged loudly and
 ingestion continues — instrumentation never gains the power to stop the
 indexer. Reorg counters are incremented only *after* the transaction
-commits, never inside it, so a rolled-back write is never counted.
+commits, never inside it, so a rolled-back write is never counted. The two
+confidence gauges are set at the end of every successful promotion pass
+(see [Confidence tier promotion](#confidence-tier-promotion)) — they report
+the node's own watermarks, not a row count, so they read `0` until the
+promoter has run at least once.
 
 `prometheus.yml` in the repo root scrapes both targets. The `:8080`
 exposition above was captured from a running process; the `:9100` names come
@@ -581,6 +643,7 @@ is `.env.example`.
 | `POOL_ADDRESS` | no | WETH/USDC 0.05% pool | `0xd0b5…f224` |
 | `REORG_LOOKBACK` | no | `64` | Blocks of history retained for ancestor resolution |
 | `METRICS_ADDR` | no | `:9100` | Prometheus listener |
+| `PROMOTION_INTERVAL` | no | `1m` | How often to poll `safe`/`finalized` tags and advance confidence tiers |
 
 **`cmd/api`**
 
@@ -607,6 +670,14 @@ The indexer verifies it is talking to chain id 8453 against the live
 connection at startup, which is why there is no `CHAIN_ID` variable: a check
 against the node itself cannot be fooled by a stale config value.
 
+**`PROMOTION_INTERVAL` is deliberately not aggressive.** Finality moves far
+slower than heads — on Base the finalized tag typically lags the chain tip
+by minutes — so polling it on every new head would be almost entirely
+wasted RPC calls. A promotion pass is idempotent (see [Confidence tier
+promotion](#confidence-tier-promotion)), so a shorter interval only costs
+extra RPC calls and a longer one only delays how soon a row reaches its
+true tier; neither changes correctness.
+
 ---
 
 ## Limitations
@@ -629,12 +700,20 @@ section is honest.
    the time-travel section — this is a schema-level limit, not a to-do.
 4. **Replay is count-granular.** The invariant holds; per-row reconstruction
    from the log is impossible with this schema.
-5. **Confidence tiers are defined and enforced, but nothing promotes them.**
-   `unsafe`/`safe`/`finalized` exist on `swap_events` and `blocks`, and
-   `finalized` rows are structurally immune to every `status` write. But no
-   production code ever advances a row past `unsafe` — the promoter that
-   would bury blocks as the chain moves on is not written. The guards are
-   real; today they guard a state nothing reaches.
+5. **Confidence tier promotion exists but is unverified against a live Base
+   node.** `internal/chain.ConfidencePromoter`, wired into `cmd/indexer` on
+   its own `PROMOTION_INTERVAL` timer, advances `unsafe → safe →
+   finalized` on `swap_events` and `blocks` from the connected node's own
+   `"safe"`/`"finalized"` `eth_getBlockByNumber` tags — see [Confidence
+   tier promotion](#confidence-tier-promotion). The tier-boundary,
+   monotonicity, canonical-only, and both-tables-agree guarantees are
+   proven against a live Postgres with a scripted `TagFetcher`. What is
+   **not** proven: whether a real Base node actually answers both tags the
+   way op-geth/op-node document — there were no RPC credentials in this
+   environment (see #1 above), so `Client.BlockByTag`'s live round trip has
+   never executed. If a tag is unsupported, the promoter fails that pass
+   loudly (`ErrTagUnsupported`) rather than guessing; it does not fall back
+   to a confirmation-count heuristic.
 6. **`view_output` is invalidated but never populated.** Reorg invalidation
    deletes overlapping windows in the reorg's own transaction. No refresh
    job writes windows, so `GET /views/{name}/output` returns `[]` in
@@ -669,6 +748,8 @@ the current shape.
 | `internal/store/reorg_store.go` | Orphaning under a concurrent finalizer; why `ResumePoint` ≠ `MAX(block_number)` |
 | `internal/chain/reorg.go` | Two-pointer ancestor walk, fetch-by-hash, the four sentinels |
 | `internal/chain/pipeline.go` | One transaction per head; why a `ReorgEvent` is once-only |
+| `internal/store/promote.go` | Tier-boundary inclusivity; why the finalized `UPDATE` must run before the safe one |
+| `internal/chain/promote.go` | Watermarks over a confirmation count; fail loudly on an unsupported tag |
 | `internal/query/executor.go` | Why identifiers cannot be bind parameters, and what that forces |
 | `internal/views/price.go` | `sqrtPriceX96` math; token ordering derived, not assumed |
 | `internal/control/control_plane.go` | The rollout transition table and every gap in it |

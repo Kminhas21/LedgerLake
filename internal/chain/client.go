@@ -5,6 +5,7 @@ package chain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"time"
@@ -167,6 +168,78 @@ func (c *Client) Logs(ctx context.Context, fromBlock, toBlock uint64, addr strin
 		out = append(out, convertLog(l))
 	}
 	return out, nil
+}
+
+// BlockTag names one of the two chain-finality tags this project's
+// confidence-tier promoter (internal/chain/promote.go) uses, rather than an
+// arbitrary eth_getBlockByNumber tag string. "latest"/"earliest"/"pending"
+// have no promoter use here and are deliberately not modeled.
+type BlockTag string
+
+const (
+	// SafeTag names the node's "safe" head: the block it considers
+	// unlikely to be reorganized out, short of an unusual event.
+	SafeTag BlockTag = "safe"
+	// FinalizedTag names the node's "finalized" head: the block it
+	// guarantees will never be reorganized out.
+	FinalizedTag BlockTag = "finalized"
+)
+
+// ErrTagUnsupported is BlockByTag's answer when the connected node reports
+// nothing for the requested tag — either because it does not implement the
+// tag at all, or because the chain has not produced a block that tag names
+// yet (e.g. very early in a fresh chain's life). Both cases mean the
+// caller has no real watermark to act on.
+//
+// This project's confidence promoter treats that as fatal to the promotion
+// pass, not as a signal to fall back to a confirmation-count heuristic —
+// see promote.go's package doc comment for the reasoning. A distinct
+// sentinel (rather than a generic wrapped error) is what lets that decision
+// be made with errors.Is instead of by matching message text.
+var ErrTagUnsupported = errors.New("chain: block tag unsupported by node, or chain has no block for it yet")
+
+// blockTagNumbers maps BlockTag to go-ethereum's own special negative
+// rpc.BlockNumber sentinels. Passing one of these through
+// ethclient.Client.HeaderByNumber makes it request the literal JSON-RPC
+// strings "safe"/"finalized" that eth_getBlockByNumber's spec defines (see
+// ethclient's own toBlockNumArg) — reusing the exact request go-ethereum
+// already knows how to build, rather than hand-rolling a raw JSON-RPC call
+// through the client's underlying *rpc.Client.
+var blockTagNumbers = map[BlockTag]int64{
+	SafeTag:      int64(rpc.SafeBlockNumber),
+	FinalizedTag: int64(rpc.FinalizedBlockNumber),
+}
+
+// BlockByTag returns the block currently named by tag ("safe" or
+// "finalized") — the connected node's own statement about how far back it
+// guarantees never to reorg. This is the primitive the confidence
+// promoter is built on: it drives tier promotion from these tags rather
+// than a hardcoded confirmation count, because the tags are the upstream's
+// own watermark and a fixed N-block heuristic would be this codebase
+// guessing at someone else's consensus.
+//
+// Base is an OP-Stack chain and both tags are documented as supported by
+// op-geth/op-node, but that claim has NOT been verified against a live
+// node in this environment — there were no RPC credentials available (see
+// the README's Limitations). If a node does not support a tag, or has not
+// produced a block for it yet, eth_getBlockByNumber answers with a null
+// result; go-ethereum's HeaderByNumber turns that into ethereum.NotFound,
+// which this method turns into ErrTagUnsupported. It deliberately does not
+// catch that error and substitute any other value — see ErrTagUnsupported's
+// doc comment.
+func (c *Client) BlockByTag(ctx context.Context, tag BlockTag) (*Block, error) {
+	num, ok := blockTagNumbers[tag]
+	if !ok {
+		return nil, fmt.Errorf("chain: block tag %q is not one of %q/%q", tag, SafeTag, FinalizedTag)
+	}
+	h, err := c.http.HeaderByNumber(ctx, big.NewInt(num))
+	if err != nil {
+		if errors.Is(err, ethereum.NotFound) {
+			return nil, fmt.Errorf("chain: tag %q: %w", tag, ErrTagUnsupported)
+		}
+		return nil, fmt.Errorf("chain: block tag %q: %w", tag, err)
+	}
+	return headerToBlock(h)
 }
 
 // ChainID returns the chain id the connected node reports via eth_chainId.

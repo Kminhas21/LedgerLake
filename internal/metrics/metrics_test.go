@@ -110,6 +110,23 @@ func TestNewIndexerMetrics_IngestionLag_Sets(t *testing.T) {
 	assert.Equal(t, float64(0), testutil.ToFloat64(m.IngestionLag))
 }
 
+// TestNewIndexerMetrics_ConfidenceHeights_SetIndependently proves the two
+// tier-watermark gauges are wired to distinct collectors under distinct
+// names: setting one must not move the other, which is exactly the kind of
+// copy-paste mistake two gauges built in the same constructor invite (e.g.
+// both accidentally built with the same prometheus.GaugeOpts.Name, which
+// would panic on double-registration rather than silently alias -- but a
+// mix-up of which field is set to which value would not).
+func TestNewIndexerMetrics_ConfidenceHeights_SetIndependently(t *testing.T) {
+	m := NewIndexerMetrics(prometheus.NewRegistry())
+
+	m.ConfidenceSafeHeight.Set(120)
+	m.ConfidenceFinalizedHeight.Set(100)
+
+	assert.Equal(t, float64(120), testutil.ToFloat64(m.ConfidenceSafeHeight))
+	assert.Equal(t, float64(100), testutil.ToFloat64(m.ConfidenceFinalizedHeight))
+}
+
 // -----------------------------------------------------------------------
 // APIMetrics
 // -----------------------------------------------------------------------

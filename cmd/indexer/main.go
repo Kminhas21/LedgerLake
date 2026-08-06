@@ -19,6 +19,11 @@
 //	               so without this listener its own metrics — reorgs
 //	               detected, rows orphaned, ingestion lag — are produced
 //	               but never scrapable.
+//	PROMOTION_INTERVAL  how often to poll the connected node's safe/finalized
+//	               tags and advance confidence tiers (default 1m; accepts
+//	               any time.ParseDuration string, e.g. "30s", "5m"). Runs on
+//	               its own schedule, separate from ingestion — see
+//	               internal/chain.ConfidencePromoter's doc comment.
 package main
 
 import (
@@ -91,6 +96,10 @@ func run(logger *slog.Logger) error {
 	if metricsAddr == "" {
 		metricsAddr = defaultMetricsAddr
 	}
+	promotionInterval, err := envDuration("PROMOTION_INTERVAL", chain.DefaultPromotionInterval)
+	if err != nil {
+		return err
+	}
 
 	// SIGINT/SIGTERM cancel the context, which unwinds the ingestor's head
 	// loop cleanly instead of killing it mid-transaction.
@@ -131,17 +140,36 @@ func run(logger *slog.Logger) error {
 		logger.Error("PIPELINE HALTED — operator action required", "err", cause)
 	})
 
+	// The confidence promoter runs on its own schedule, independent of
+	// ingestion — see internal/chain.ConfidencePromoter's doc comment for
+	// why (finality moves far slower than heads) and why a failed pass must
+	// never be allowed to stop ix.Run below. client satisfies TagFetcher the
+	// same way it satisfies RPCClient/BlockFetcher above.
+	promoter := chain.NewConfidencePromoter(s, client, logger)
+	promoter.SetMetrics(chain.DefaultMetrics)
+
 	// runCtx is derived from ctx, with its own cancel, so the metrics
-	// listener stops whenever ingestion stops for *any* reason — not only a
-	// SIGINT/SIGTERM (which already cancels ctx itself), but also a halted
-	// pipeline, which leaves ctx uncancelled while ix.Run returns. Without
-	// this the metrics listener would run on, alone, after the process has
-	// nothing left to report.
+	// listener and the promoter loop both stop whenever ingestion stops for
+	// *any* reason — not only a SIGINT/SIGTERM (which already cancels ctx
+	// itself), but also a halted pipeline, which leaves ctx uncancelled
+	// while ix.Run returns. Without this they would run on, alone, after
+	// the process has nothing left to report or promote.
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
 	metricsErrCh := make(chan error, 1)
 	go func() { metricsErrCh <- metrics.Serve(runCtx, metricsAddr, chain.DefaultMetricsRegistry) }()
+
+	// promoter.Run never returns an error — a failed pass is logged and
+	// retried next tick, never fatal to ix.Run below (see its own doc
+	// comment). promoterDone exists purely so shutdown can wait for the
+	// goroutine to actually exit before this function returns, the same
+	// clean-stop contract the metrics listener gets via metricsErrCh.
+	promoterDone := make(chan struct{})
+	go func() {
+		defer close(promoterDone)
+		promoter.Run(runCtx, promotionInterval)
+	}()
 
 	// Every other startup dependency below this point fails fast:
 	// DATABASE_URL, BASE_WS_URL/BASE_HTTP_URL and store.VerifySchema all
@@ -163,18 +191,21 @@ func run(logger *slog.Logger) error {
 		close(metricsErrCh)
 	}
 
-	logger.Info("starting indexer", "pool", pool, "reorg_lookback", lookback, "metrics_addr", metricsAddr)
+	logger.Info("starting indexer", "pool", pool, "reorg_lookback", lookback,
+		"metrics_addr", metricsAddr, "promotion_interval", promotionInterval)
 
 	runErr := ix.Run(runCtx)
-	// Whichever of the two stopped first, stop the other and wait for it —
+	// Whichever of these stopped first, stop the others and wait for them —
 	// the same bounded-shutdown contract metrics.Serve and ix.Run each
-	// already give their own callers individually, just applied to both of
+	// already give their own callers individually, just applied to all of
 	// them together here. If the metrics listener already failed and its
 	// channel was closed above, receiving from it now yields the zero value
 	// (nil) instantly instead of blocking — exactly what's wanted, since
-	// there is nothing left to wait for.
+	// there is nothing left to wait for. promoter.Run has no error to
+	// report, so waiting on promoterDone closing is all shutdown needs from it.
 	cancelRun()
 	metricsErr := <-metricsErrCh
+	<-promoterDone
 
 	if ctx.Err() != nil {
 		logger.Info("shutting down")
@@ -208,6 +239,23 @@ func requireEnv(key string) (string, error) {
 		return "", fmt.Errorf("%s is required", key)
 	}
 	return v, nil
+}
+
+// envDuration parses key as a time.ParseDuration string (e.g. "30s", "5m"),
+// returning def when the variable is unset. A malformed value fails
+// startup by name, the same contract envInt already gives REORG_LOOKBACK —
+// this project's rule that missing or wrong configuration is loud, not a
+// silently ignored default.
+func envDuration(key string, def time.Duration) (time.Duration, error) {
+	raw := os.Getenv(key)
+	if raw == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%s: %q is not a valid duration: %w", key, raw, err)
+	}
+	return d, nil
 }
 
 func envInt(key string, def int) (int, error) {

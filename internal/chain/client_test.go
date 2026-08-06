@@ -61,6 +61,23 @@ func TestHeaderToBlock_NilHeader(t *testing.T) {
 	assert.Error(t, err)
 }
 
+// TestBlockByTag_RejectsUnknownTag exercises the one branch of BlockByTag
+// that needs no live RPC connection at all: the map lookup that validates
+// tag before ever touching c.http. A zero-value *Client is safe here
+// specifically because that lookup runs first and returns before c.http
+// (nil on a zero-value Client) is ever dereferenced — proven by this test
+// not panicking. The safe/finalized round trip against a real node is
+// covered by internal/chain/promote_test.go's fakes, and against a real
+// Base node it is NOT verified anywhere in this repo (no RPC credentials
+// in this environment — see the README's Limitations).
+func TestBlockByTag_RejectsUnknownTag(t *testing.T) {
+	c := &Client{}
+	_, err := c.BlockByTag(context.Background(), BlockTag("bogus"))
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrTagUnsupported,
+		"an unrecognized tag is a caller bug, distinct from a node that legitimately can't answer safe/finalized")
+}
+
 // TestConvertLog verifies the conversion from go-ethereum's types.Log into
 // our own Log type, including the topic-padding behavior when an event has
 // fewer than 4 topics (Swap has 1: the event signature hash; it has no

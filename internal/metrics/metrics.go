@@ -135,6 +135,28 @@ type IndexerMetrics struct {
 	// overloaded database, or a pipeline halt silently leaving the cursor
 	// stalled while new heads keep arriving on the subscription.
 	IngestionLag prometheus.Gauge
+
+	// ConfidenceSafeHeight is the highest block height the connected node
+	// reported as its "safe" tag as of the most recent confidence-tier
+	// promotion pass (internal/chain's ConfidencePromoter). It answers "how
+	// far has the safe watermark advanced" -- not "how many rows are
+	// safe", which is a question about the promotion the node's own
+	// consensus is willing to make, independent of whether this indexer
+	// has caught up on ingesting that far. A value that stops advancing
+	// while IngestionLag stays healthy means the connected node itself has
+	// stopped moving its safe tag, not that this process has a problem.
+	ConfidenceSafeHeight prometheus.Gauge
+
+	// ConfidenceFinalizedHeight is the same reading for the node's
+	// "finalized" tag. This is the number that makes the Bronze/Silver/Gold
+	// tier model observable on a dashboard: everything at or below it is
+	// immutable (see migrations/002_confidence_tier.up.sql's CHECK and
+	// MarkOrphaned's finalized guard), and on Base it should trail
+	// ConfidenceSafeHeight by minutes, following L1 finality. A value of 0
+	// after the promoter has run at least once means the node has never
+	// reported a finalized block -- worth an alert on any chain that has
+	// been live a while.
+	ConfidenceFinalizedHeight prometheus.Gauge
 }
 
 // NewIndexerMetrics builds an IndexerMetrics whose collectors are
@@ -156,6 +178,14 @@ func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 		IngestionLag: f.NewGauge(prometheus.GaugeOpts{
 			Name: "ledgerlake_ingestion_lag_blocks",
 			Help: "Blocks between the chain tip most recently observed and the ingestor's own cursor.",
+		}),
+		ConfidenceSafeHeight: f.NewGauge(prometheus.GaugeOpts{
+			Name: "ledgerlake_confidence_safe_height",
+			Help: "Highest block height named by the connected node's own \"safe\" tag as of the last confidence promotion pass.",
+		}),
+		ConfidenceFinalizedHeight: f.NewGauge(prometheus.GaugeOpts{
+			Name: "ledgerlake_confidence_finalized_height",
+			Help: "Highest block height named by the connected node's own \"finalized\" tag as of the last confidence promotion pass. Rows at or below this height are immutable.",
 		}),
 	}
 }

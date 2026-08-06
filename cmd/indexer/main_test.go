@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // TestAwaitMetricsBind_ReportsAnErrorThatArrivesWithinGrace is the direct
@@ -61,4 +62,42 @@ func TestAwaitMetricsBind_DelayedErrorWithinGraceIsStillCaught(t *testing.T) {
 
 	assert.True(t, failed)
 	assert.Equal(t, wantErr, err)
+}
+
+// TestEnvDuration_UsesDefaultWhenUnset proves PROMOTION_INTERVAL's absence
+// takes chain.DefaultPromotionInterval rather than erroring or zeroing —
+// the same "unset means default, not required" contract POOL_ADDRESS and
+// REORG_LOOKBACK already have via envInt.
+func TestEnvDuration_UsesDefaultWhenUnset(t *testing.T) {
+	t.Setenv("TEST_PROMOTION_INTERVAL_UNSET", "")
+
+	d, err := envDuration("TEST_PROMOTION_INTERVAL_UNSET", 90*time.Second)
+
+	require.NoError(t, err)
+	assert.Equal(t, 90*time.Second, d)
+}
+
+// TestEnvDuration_ParsesASetValue proves a real value round-trips through
+// time.ParseDuration rather than being ignored in favor of the default.
+func TestEnvDuration_ParsesASetValue(t *testing.T) {
+	t.Setenv("TEST_PROMOTION_INTERVAL_SET", "5m")
+
+	d, err := envDuration("TEST_PROMOTION_INTERVAL_SET", 90*time.Second)
+
+	require.NoError(t, err)
+	assert.Equal(t, 5*time.Minute, d)
+}
+
+// TestEnvDuration_RejectsAMalformedValue proves a typo'd duration fails
+// loudly, by name, rather than silently falling back to the default — the
+// same rule envInt already enforces for REORG_LOOKBACK, so a mistyped
+// PROMOTION_INTERVAL is caught at startup instead of promotion silently
+// running on some other cadence than the operator intended.
+func TestEnvDuration_RejectsAMalformedValue(t *testing.T) {
+	t.Setenv("TEST_PROMOTION_INTERVAL_BAD", "5 minutes")
+
+	_, err := envDuration("TEST_PROMOTION_INTERVAL_BAD", 90*time.Second)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "TEST_PROMOTION_INTERVAL_BAD")
 }
