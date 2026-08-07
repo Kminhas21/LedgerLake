@@ -271,8 +271,8 @@ Against a live Postgres, driven by a scripted RPC fake: crash before the
 reorg commit, crash after it, an interrupted backfill, a second competing
 fork after a crash, the original chain winning after a crash, a reorg
 reaching a finalized row, a deep reorg re-ingesting a whole fork, and a
-concurrent finalizer racing the orphaning. 257 tests across 8 packages; all
-pass.
+concurrent finalizer racing the orphaning. The full suite — every package
+in this repo — runs green against it.
 
 **No real Base reorg has ever been observed by this code.** The correctness
 argument is: the state machine is exercised over every ordering that
