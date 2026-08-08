@@ -216,11 +216,13 @@ func TestAppendSwapEvent_DuplicateIsNoOp(t *testing.T) {
 	assert.Equal(t, 1, count)
 }
 
-// TestRecordCommit inserts a commit_log row and checks it gets a
-// monotonically increasing version_id — commit_log is LedgerLake's append-
-// only version history, so each call must produce a new id, never reuse
-// or update an existing one.
-func TestRecordCommit(t *testing.T) {
+// TestRecordCommit_ReturnsIncreasingVersionIDs inserts two commit_log rows
+// and checks each gets a monotonically increasing version_id —
+// commit_log is LedgerLake's append-only version history, so each call
+// must produce a new id, never reuse or update an existing one. This is
+// the pre-existing behaviour the task's change to parent_version_id
+// derivation must not disturb.
+func TestRecordCommit_ReturnsIncreasingVersionIDs(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
 
@@ -228,19 +230,190 @@ func TestRecordCommit(t *testing.T) {
 	var firstID, secondID int64
 	err := s.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		firstID, err = RecordCommit(ctx, tx, "swap_events", "append", &start, &end, 1, nil)
+		firstID, err = RecordCommit(ctx, tx, "swap_events", "append", &start, &end, 1)
 		return err
 	})
 	require.NoError(t, err)
 
 	err = s.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		secondID, err = RecordCommit(ctx, tx, "swap_events", "append", &start, &end, 1, &firstID)
+		secondID, err = RecordCommit(ctx, tx, "swap_events", "append", &start, &end, 1)
 		return err
 	})
 	require.NoError(t, err)
 
 	assert.Greater(t, secondID, firstID)
+}
+
+// TestRecordCommit_AllFourOperationsRoundTrip checks that RecordCommit's
+// pre-existing behaviour — accepting each of the four operations the
+// commit_log_operation_check CHECK constraint allows, and faithfully
+// storing affected_row_count — survived this task's change to how
+// parent_version_id is derived (the INSERT's shape changed; what it
+// stores for every other column must not have).
+func TestRecordCommit_AllFourOperationsRoundTrip(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	start, end := uint64(1), uint64(1)
+
+	for i, op := range []string{"append", "rollback", "restore", "schema_change"} {
+		rows := i + 1
+		var id int64
+		require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+			var err error
+			id, err = RecordCommit(ctx, tx, "swap_events", op, &start, &end, rows)
+			return err
+		}))
+
+		var gotOp string
+		var gotRows int
+		require.NoError(t, s.DB.QueryRowContext(ctx,
+			"SELECT operation, affected_row_count FROM commit_log WHERE version_id = $1", id,
+		).Scan(&gotOp, &gotRows))
+		assert.Equal(t, op, gotOp)
+		assert.Equal(t, rows, gotRows)
+	}
+}
+
+// commitParent reads back the parent_version_id RecordCommit derived for
+// a given version_id, as a nullable int64 so the root-of-chain case
+// (NULL) is distinguishable from "points at version 0", which is not a
+// value version_id (a BIGSERIAL starting at 1) can ever take.
+func commitParent(t *testing.T, s *Store, versionID int64) sql.NullInt64 {
+	t.Helper()
+	var parent sql.NullInt64
+	require.NoError(t, s.DB.QueryRowContext(context.Background(),
+		"SELECT parent_version_id FROM commit_log WHERE version_id = $1", versionID,
+	).Scan(&parent))
+	return parent
+}
+
+// recordCommitFor is a small helper the lineage tests below share: it
+// records one 'append' commit_log row for table inside its own
+// transaction and returns the new version_id.
+func recordCommitFor(t *testing.T, s *Store, table string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	start, end := uint64(1), uint64(1)
+	var id int64
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		id, err = RecordCommit(ctx, tx, table, "append", &start, &end, 1)
+		return err
+	}))
+	return id
+}
+
+// TestRecordCommit_FirstCommitForATableHasNoParent checks the root of a
+// brand-new table's chain: nothing came before it, so parent_version_id
+// must be NULL, not some sentinel value.
+func TestRecordCommit_FirstCommitForATableHasNoParent(t *testing.T) {
+	s := openTestStore(t)
+
+	id := recordCommitFor(t, s, "swap_events")
+
+	parent := commitParent(t, s, id)
+	assert.False(t, parent.Valid,
+		"the first commit_log row ever written for a table must have a NULL parent_version_id")
+}
+
+// TestRecordCommit_SecondCommitForATablePointsAtTheFirst checks the
+// simplest non-root link: a table's second commit must name its first as
+// its parent.
+func TestRecordCommit_SecondCommitForATablePointsAtTheFirst(t *testing.T) {
+	s := openTestStore(t)
+
+	firstID := recordCommitFor(t, s, "swap_events")
+	secondID := recordCommitFor(t, s, "swap_events")
+
+	parent := commitParent(t, s, secondID)
+	require.True(t, parent.Valid, "a table's second commit must have a parent")
+	assert.Equal(t, firstID, parent.Int64)
+}
+
+// TestRecordCommit_InterleavedTablesEachFollowTheirOwnChain is the test
+// that catches a RecordCommit whose parent-deriving subquery lost its
+// `WHERE table_name = $1` filter. Commits alternate between two
+// unrelated table_name values so that, if the filter were dropped, each
+// new row would pick up whichever commit landed most recently overall
+// (the *other* table's) instead of the tip of its own chain.
+func TestRecordCommit_InterleavedTablesEachFollowTheirOwnChain(t *testing.T) {
+	s := openTestStore(t)
+
+	swapFirst := recordCommitFor(t, s, "swap_events")
+	blocksFirst := recordCommitFor(t, s, "blocks")
+	swapSecond := recordCommitFor(t, s, "swap_events")
+	blocksSecond := recordCommitFor(t, s, "blocks")
+
+	assert.False(t, commitParent(t, s, swapFirst).Valid, "swap_events' first commit has no parent")
+	assert.False(t, commitParent(t, s, blocksFirst).Valid, "blocks' first commit has no parent")
+
+	swapParent := commitParent(t, s, swapSecond)
+	require.True(t, swapParent.Valid)
+	assert.Equal(t, swapFirst, swapParent.Int64,
+		"swap_events' second commit must point at swap_events' first commit, "+
+			"not at blocks' commit that landed in between")
+
+	blocksParent := commitParent(t, s, blocksSecond)
+	require.True(t, blocksParent.Valid)
+	assert.Equal(t, blocksFirst, blocksParent.Int64,
+		"blocks' second commit must point at blocks' first commit, "+
+			"not at swap_events' commit that landed in between")
+}
+
+// TestRecordCommit_ChainWalkVisitsEveryCommitOnceInDescendingOrder proves
+// the feature, not just the mechanism behind it: it records five commits
+// for one table, then reconstructs the lineage the way a reader actually
+// would — starting from the latest version and following
+// parent_version_id back — and checks that walk visits every commit for
+// that table exactly once, newest first, and terminates at NULL rather
+// than looping or stopping short.
+func TestRecordCommit_ChainWalkVisitsEveryCommitOnceInDescendingOrder(t *testing.T) {
+	s := openTestStore(t)
+
+	const chainLength = 5
+	ids := make([]int64, chainLength)
+	for i := range ids {
+		ids[i] = recordCommitFor(t, s, "swap_events")
+	}
+
+	var walked []int64
+	current := ids[len(ids)-1]
+	for {
+		walked = append(walked, current)
+		parent := commitParent(t, s, current)
+		if !parent.Valid {
+			break
+		}
+		current = parent.Int64
+	}
+
+	expected := make([]int64, len(ids))
+	for i, id := range ids {
+		expected[len(ids)-1-i] = id
+	}
+	assert.Equal(t, expected, walked,
+		"the walk must visit every commit for the table exactly once, newest first, terminating at the NULL root")
+}
+
+// TestRecordCommit_ParentVersionIDForeignKeyIsEnforced checks that the
+// self-referencing REFERENCES commit_log(version_id) constraint genuinely
+// rejects a nonexistent parent, rather than the schema merely declaring
+// one that nothing in practice can violate. RecordCommit itself can never
+// produce an invalid parent (it derives one from a row already in the
+// table, or NULL), so this bypasses it and inserts directly to prove the
+// database — not just the application — is what holds the invariant.
+func TestRecordCommit_ParentVersionIDForeignKeyIsEnforced(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	_, err := s.DB.ExecContext(ctx, `
+		INSERT INTO commit_log (table_name, operation, affected_row_count, parent_version_id)
+		VALUES ('swap_events', 'append', 1, 999999)
+	`)
+	require.Error(t, err, "a parent_version_id with no matching version_id must be rejected")
+	assert.Contains(t, err.Error(), "foreign key",
+		"expected a foreign key violation, got: %v", err)
 }
 
 // newTestBlock builds a *Block for tests. Block n's hash is derived from n,

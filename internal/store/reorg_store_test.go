@@ -733,7 +733,7 @@ func TestMarkOrphaned_AtomicWithCommitLog(t *testing.T) {
 		}
 		affected = n
 		start, end := uint64(200), uint64(201)
-		_, err = RecordCommit(ctx, tx, "swap_events", "rollback", &start, &end, n, nil)
+		_, err = RecordCommit(ctx, tx, "swap_events", "rollback", &start, &end, n)
 		return err
 	}))
 	assert.Equal(t, 2, affected)

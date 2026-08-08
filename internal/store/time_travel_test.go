@@ -65,7 +65,7 @@ func TestTableAsOfBlock_ExcludesOrphanedRowsBelowHeight(t *testing.T) {
 			return err
 		}
 		start, end := uint64(103), uint64(105)
-		_, err = RecordCommit(ctx, tx, "swap_events", "rollback", &start, &end, n, nil)
+		_, err = RecordCommit(ctx, tx, "swap_events", "rollback", &start, &end, n)
 		return err
 	}))
 

@@ -165,16 +165,61 @@ func AppendSwapEvent(ctx context.Context, tx *sql.Tx, e *SwapEvent) (inserted, r
 //
 // The set is enforced by a CHECK constraint on the column, so a value
 // outside it fails the whole transaction rather than being recorded.
+//
+// # Lineage
+//
+// parent_version_id is derived here, not accepted from the caller: the
+// INSERT's VALUES list includes a correlated subquery,
+// `SELECT MAX(version_id) FROM commit_log WHERE table_name = $1`, so the
+// new row's parent is always the current tip of *this table's* chain,
+// computed and written in the same statement rather than read in one
+// round trip and inserted in a second. table is repeated as the join key
+// on purpose — every one of this function's five production callers
+// passes a fixed table name ("swap_events" from internal/chain/pipeline.go,
+// a variable table name from AddColumn's schema_change path), and the
+// subquery has to filter on it or two tables' chains would treat each
+// other's commits as ancestors. No caller can opt out of this: there used
+// to be a parentVersionID parameter here and every call site passed nil,
+// which meant the column was defined but always empty. Deriving it
+// centrally instead of trusting five call sites to compute and pass it
+// correctly is what makes the lineage impossible to omit.
+//
+// version_id is a single BIGSERIAL shared by every table_name, while each
+// table's chain is its own linked list threaded through
+// parent_version_id. So two tables' commits interleave in id space
+// (table A's version 12 can sit between table B's versions 40 and 41) —
+// that is expected, not a bug: walk a chain by following
+// parent_version_id, not by assuming consecutive ids belong to the same
+// table.
+//
+// # A known, accepted race in the parent link
+//
+// Like views.Register's version-number derivation (see the "A known,
+// accepted race" comment on that function), this runs under
+// store.WithTx's default READ COMMITTED, where isolation is not what the
+// caller needs — atomicity is (see the "One transaction" comment in
+// Pipeline.OnBlock). Two concurrent RecordCommit calls for the same table
+// could both read the same MAX(version_id) and each write a child pointing
+// at it, forking the chain instead of extending it in one line. This was
+// considered and accepted, not missed: LedgerLake has exactly one writer
+// by design (a single indexer process — see the README's "Concurrency
+// control" section), so there is no second writer to race against in
+// production. Unlike Register's version number, there is no uniqueness
+// constraint here to turn a hypothetical race into a loud error, because
+// building one would mean designing conflict detection for a concurrency
+// scenario this architecture does not have — which is exactly the
+// over-building this task was scoped to avoid.
 func RecordCommit(ctx context.Context, tx *sql.Tx, table, operation string,
-	blockRangeStart, blockRangeEnd *uint64, affectedRows int, parentVersionID *int64) (int64, error) {
+	blockRangeStart, blockRangeEnd *uint64, affectedRows int) (int64, error) {
 	var id int64
 	err := tx.QueryRowContext(ctx, `
 		INSERT INTO commit_log
 		  (table_name, operation, block_range_start, block_range_end,
 		   affected_row_count, parent_version_id)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		VALUES ($1, $2, $3, $4, $5,
+		  (SELECT MAX(version_id) FROM commit_log WHERE table_name = $1))
 		RETURNING version_id
-	`, table, operation, blockRangeStart, blockRangeEnd, affectedRows, parentVersionID).Scan(&id)
+	`, table, operation, blockRangeStart, blockRangeEnd, affectedRows).Scan(&id)
 	if err != nil {
 		return 0, fmt.Errorf("store: record commit: %w", err)
 	}

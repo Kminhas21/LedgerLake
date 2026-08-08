@@ -146,7 +146,7 @@ func (s *Store) AddColumn(ctx context.Context, tx *sql.Tx, table, col, colType s
 	// affected_row_count is 0: a schema change touches no swap_events rows
 	// (existing rows simply gain a NULL in the new column, which is not a
 	// write RecordCommit's affected-row accounting is meant to describe).
-	id, err := RecordCommit(ctx, tx, table, "schema_change", nil, nil, 0, nil)
+	id, err := RecordCommit(ctx, tx, table, "schema_change", nil, nil, 0)
 	if err != nil {
 		return 0, false, err
 	}

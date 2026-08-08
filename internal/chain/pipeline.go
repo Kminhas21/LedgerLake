@@ -258,7 +258,7 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 				return err
 			}
 			orphaned = n
-			if _, err := store.RecordCommit(ctx, tx, "swap_events", "rollback", &from, &to, n, nil); err != nil {
+			if _, err := store.RecordCommit(ctx, tx, "swap_events", "rollback", &from, &to, n); err != nil {
 				return err
 			}
 			// The rollback above only tells the ledger what is no longer
@@ -304,7 +304,7 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 		// already had. It lands in this transaction, so the version and the
 		// status change it describes commit together or not at all.
 		if restored > 0 {
-			if _, err := store.RecordCommit(ctx, tx, "swap_events", "restore", &from, &to, restored, nil); err != nil {
+			if _, err := store.RecordCommit(ctx, tx, "swap_events", "restore", &from, &to, restored); err != nil {
 				return err
 			}
 		}
@@ -315,7 +315,7 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 		if inserted == 0 {
 			return nil
 		}
-		_, err := store.RecordCommit(ctx, tx, "swap_events", "append", &from, &to, inserted, nil)
+		_, err := store.RecordCommit(ctx, tx, "swap_events", "append", &from, &to, inserted)
 		return err
 	})
 	if txErr != nil {
@@ -531,7 +531,7 @@ func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
 				return err
 			}
 			if _, err := store.RecordCommit(ctx, tx, "swap_events", "rollback",
-				&discardedFrom, &discardedTo, discardedRows, nil); err != nil {
+				&discardedFrom, &discardedTo, discardedRows); err != nil {
 				return err
 			}
 			// Same reasoning as the reorg path in OnBlock: everything just

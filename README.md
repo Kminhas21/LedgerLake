@@ -361,8 +361,23 @@ Worth being precise, because "OCC" gets used loosely:
 
 What is *not* here: multi-writer version-conflict detection on the commit
 log itself — a second writer reading version N, writing N+1, and aborting on
-conflict. There is one writer, so there is nothing to conflict with. The
-`parent_version_id` column exists for it and is currently always NULL.
+conflict. There is one writer, so there is nothing to conflict with.
+
+`parent_version_id` is populated and walkable, but it is lineage, not
+concurrency control. `store.RecordCommit` derives it itself, inside the
+`INSERT`, as the current tip of that `table_name`'s chain (`SELECT
+MAX(version_id) FROM commit_log WHERE table_name = $1`) — so every commit
+after a table's first names its immediate predecessor, and following
+`parent_version_id` back from any version reconstructs that table's whole
+history in order. Two tables' chains interleave in `version_id` space
+(it's one global `BIGSERIAL`) but each chain is still totally ordered
+within itself. Two concurrent `RecordCommit` calls for the same table
+could in principle read the same tip and fork the chain — accepted, not
+missed, for the same single-writer reason as everything else in this
+section, and documented at the derivation itself in
+`internal/store/swap_events.go`. No version-conflict check was added
+alongside it: that would be building OCC for a writer count this system
+does not have.
 
 ---
 
@@ -720,8 +735,10 @@ section is honest.
    practice. The view math (rolling volume, spot price from `sqrtPriceX96`,
    1-minute OHLC) exists in `internal/views` and computes from `swap_events`
    on demand.
-7. **`parent_version_id` is always NULL.** The column is in the schema for
-   an explicit version-lineage link; no writer sets it.
+7. **`parent_version_id` is lineage, not concurrency control.** It is
+   populated and walkable (see [Concurrency control](#concurrency-control)),
+   but it does not detect or reject conflicting writers — there is exactly
+   one writer, so nothing there to detect.
 8. **Prometheus and Grafana have never successfully started here.** Both are
    defined in `docker-compose.yml` and `prometheus.yml` targets both
    processes, but image pulls failed in this environment and neither has
