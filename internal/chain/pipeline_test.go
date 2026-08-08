@@ -370,6 +370,16 @@ func TestPipeline_HandlesReorg(t *testing.T) {
 	}
 	require.Equal(t, 5, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'canonical'"))
 
+	// Captured before the reorg so the rollback's parent_version_id can be
+	// checked against the real tip of swap_events' commit_log chain at the
+	// moment it was written, not merely asserted non-NULL. Each of the
+	// five blocks above recorded one 'append', so this is block 5's.
+	var lastAppendBeforeReorg int64
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		`SELECT version_id FROM commit_log
+		   WHERE table_name = 'swap_events' AND operation = 'append'
+		   ORDER BY version_id DESC LIMIT 1`).Scan(&lastAppendBeforeReorg))
+
 	// The fork: blocks 4 and 5 are replaced. 0xh4b's parent is 0xh3, the
 	// last block both chains share, so the true common ancestor is 3 and
 	// the true depth is 2 — not the depth of 1 the retired tip-only check
@@ -407,13 +417,47 @@ func TestPipeline_HandlesReorg(t *testing.T) {
 	// with a truthful row count. This is the invariant Task 5 built the
 	// pieces for but deliberately left with no production path enforcing it.
 	assert.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"))
+	var rollbackVersion int64
 	var start, end, affected int
 	require.NoError(t, s.DB.QueryRowContext(ctx,
-		`SELECT block_range_start, block_range_end, affected_row_count
-		   FROM commit_log WHERE operation = 'rollback'`).Scan(&start, &end, &affected))
+		`SELECT version_id, block_range_start, block_range_end, affected_row_count
+		   FROM commit_log WHERE operation = 'rollback'`).Scan(&rollbackVersion, &start, &end, &affected))
 	assert.Equal(t, 4, start)
 	assert.Equal(t, 5, end)
 	assert.Equal(t, 2, affected)
+
+	// Task 20: the rollback's parent_version_id must chain onto
+	// swap_events' real history — the append that immediately preceded it
+	// — not be NULL (the pre-Task-20 bug: every RecordCommit call passed
+	// nil) and not point at some other table's commit.
+	var rollbackParent sql.NullInt64
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		"SELECT parent_version_id FROM commit_log WHERE version_id = $1", rollbackVersion,
+	).Scan(&rollbackParent))
+	require.True(t, rollbackParent.Valid,
+		"the rollback must chain onto swap_events' prior history, not start a fresh root")
+	assert.Equal(t, lastAppendBeforeReorg, rollbackParent.Int64,
+		"the rollback's parent must be the append that immediately preceded it in swap_events' chain")
+
+	// The rollback and the fork's own append (fork5's swap row — a fresh
+	// insert, since block_hash "0xh5b" never existed before) commit
+	// together in OnBlock's single transaction; see the "One transaction"
+	// comment above the WithTx call in pipeline.go. RecordCommit derives
+	// parent_version_id from a correlated subquery that sees the current
+	// transaction's own uncommitted writes as well as already-committed
+	// ones, so this append must chain onto the rollback that landed one
+	// statement earlier in that same transaction — not onto whatever
+	// swap_events' tip was before the transaction began (which would be
+	// lastAppendBeforeReorg, the wrong answer if same-transaction
+	// visibility were ever broken).
+	var reorgAppendVersion int64
+	err := s.DB.QueryRowContext(ctx,
+		`SELECT version_id FROM commit_log
+		   WHERE table_name = 'swap_events' AND operation = 'append' AND parent_version_id = $1`,
+		rollbackVersion,
+	).Scan(&reorgAppendVersion)
+	require.NoError(t, err,
+		"the append recorded in the same transaction as the rollback must name it as parent")
 
 	// The stale blocks rows are gone and the fork's tip took height 5, so
 	// LastKnownBlock reflects the new canonical chain. Without MarkOrphaned's
@@ -438,6 +482,19 @@ func TestPipeline_HandlesReorg(t *testing.T) {
 		"SELECT count(*) FROM swap_events WHERE status = 'canonical' AND block_number IN (4, 5)"))
 	assert.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
 		"one reorg, one rollback version — re-ingestion must not add another")
+
+	// The backfill's own append (block 4's fork swap row) must chain onto
+	// the append that landed inside the reorg's transaction, proving the
+	// chain keeps extending correctly across a later, separate transaction
+	// too — not just within the one the rollback and its append shared.
+	var backfillAppendParent sql.NullInt64
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		`SELECT parent_version_id FROM commit_log
+		   WHERE table_name = 'swap_events' AND operation = 'append'
+		   ORDER BY version_id DESC LIMIT 1`).Scan(&backfillAppendParent))
+	require.True(t, backfillAppendParent.Valid)
+	assert.Equal(t, reorgAppendVersion, backfillAppendParent.Int64,
+		"the backfill's append must chain onto the reorg transaction's append, not skip it or fork the chain")
 }
 
 // TestPipeline_ReorgIncrementsMetrics is TestPipeline_HandlesReorg's fixture
