@@ -201,7 +201,7 @@ func TestRetrier_Do_RespectsContextCancellation(t *testing.T) {
 	r := retrier{
 		base:        longDelay,
 		capAt:       longDelay,
-		maxAttempts: 100, // large: this test's cancellation must fire long before the budget would
+		maxAttempts: 100,                                              // large: this test's cancellation must fire long before the budget would
 		jitter:      func(d time.Duration) time.Duration { return d }, // no randomness: always sleeps the full longDelay if not interrupted
 		sleep:       ctxSleep,
 	}

@@ -8,3 +8,14 @@
 # and scripts/run_local.sh are the first thing a new clone is meant to run;
 # they need to actually be runnable.
 *.sh text eol=lf
+
+# Go source must keep LF in the working tree too, for a different reason
+# than the scripts above: gofmt writes LF unconditionally and reports any
+# CRLF file as unformatted. With core.autocrlf=true (the common Windows
+# setting, and the one this project is developed under) a fresh clone
+# checked 20 of 67 .go files out with CRLF, so `gofmt -l ./...` listed them
+# all as needing formatting when nothing was actually wrong with them --
+# noise that trains a reader to ignore the one tool that catches real
+# formatting drift. The committed blobs were always LF; this line makes the
+# checked-out copies match them.
+*.go text eol=lf
