@@ -82,6 +82,10 @@ func TestRetrier_Do_RetriesRetryableFailuresWithGrowingDelaysThenSucceeds(t *tes
 	r := retrier{
 		base:  10 * time.Millisecond,
 		capAt: 1 * time.Second,
+		// Comfortably above the 4 failures below -- this test is about the
+		// backoff schedule, not the attempt budget (see
+		// TestRetrier_Do_GivesUpAfterBudgetExhausted for that).
+		maxAttempts: 10,
 		// Identity jitter: whatever backoffDelay computed is exactly what
 		// gets "slept", so the recorded sequence is deterministic instead
 		// of merely bounded by randomness.
@@ -114,6 +118,46 @@ func TestRetrier_Do_RetriesRetryableFailuresWithGrowingDelaysThenSucceeds(t *tes
 	assert.Equal(t, []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond, 80 * time.Millisecond}, sleeps)
 }
 
+// TestRetrier_Do_GivesUpAfterBudgetExhausted is the direct regression test
+// for the stall-visibility blind spot the reviewer found in round 1: with
+// no attempt limit, a persistently-failing (never self-clearing) call
+// would retry inside a single do() call forever, bounded only by ctx --
+// which meant the caller (Ingestor.processBlock) never returned, and every
+// metric/log write that only happens on return went silent for the whole
+// outage.
+//
+// fn here NEVER succeeds -- modelling a real outage, not a blip -- so this
+// proves do() gives up after exactly maxAttempts calls rather than looping
+// forever, returns a non-nil error (the caller must still be able to tell
+// the difference between "succeeded" and "gave up"), and sleeps exactly
+// maxAttempts-1 times (no sleep is wasted after the final, un-retried
+// attempt).
+func TestRetrier_Do_GivesUpAfterBudgetExhausted(t *testing.T) {
+	var sleeps int
+	r := retrier{
+		base:        time.Millisecond,
+		capAt:       10 * time.Millisecond,
+		maxAttempts: 3,
+		jitter:      func(d time.Duration) time.Duration { return d },
+		sleep: func(ctx context.Context, d time.Duration) error {
+			sleeps++
+			return nil
+		},
+	}
+
+	attempts := 0
+	err := r.do(context.Background(), func() error {
+		attempts++
+		return rpc.HTTPError{StatusCode: 429, Status: "429 Too Many Requests"}
+	})
+
+	require.Error(t, err, "a persistent failure must eventually surface as an error, not hang forever")
+	var httpErr rpc.HTTPError
+	assert.True(t, errors.As(err, &httpErr), "the exhausted error must still be inspectable as the underlying RPC failure")
+	assert.Equal(t, 3, attempts, "must call fn exactly maxAttempts times, no more and no fewer")
+	assert.Equal(t, 2, sleeps, "must sleep between attempts but not after the last, un-retried one")
+}
+
 // TestRetrier_Do_DoesNotRetryNonRetryableError is the other half of the
 // contract: getting retryability backwards turns a permanent error into an
 // infinite loop, so a non-retryable failure must return on the very first
@@ -121,9 +165,10 @@ func TestRetrier_Do_RetriesRetryableFailuresWithGrowingDelaysThenSucceeds(t *tes
 func TestRetrier_Do_DoesNotRetryNonRetryableError(t *testing.T) {
 	slept := false
 	r := retrier{
-		base:   10 * time.Millisecond,
-		capAt:  time.Second,
-		jitter: func(d time.Duration) time.Duration { return d },
+		base:        10 * time.Millisecond,
+		capAt:       time.Second,
+		maxAttempts: 10,
+		jitter:      func(d time.Duration) time.Duration { return d },
 		sleep: func(ctx context.Context, d time.Duration) error {
 			slept = true
 			return nil
@@ -154,10 +199,11 @@ func TestRetrier_Do_DoesNotRetryNonRetryableError(t *testing.T) {
 func TestRetrier_Do_RespectsContextCancellation(t *testing.T) {
 	const longDelay = 5 * time.Second
 	r := retrier{
-		base:   longDelay,
-		capAt:  longDelay,
-		jitter: func(d time.Duration) time.Duration { return d }, // no randomness: always sleeps the full longDelay if not interrupted
-		sleep:  ctxSleep,
+		base:        longDelay,
+		capAt:       longDelay,
+		maxAttempts: 100, // large: this test's cancellation must fire long before the budget would
+		jitter:      func(d time.Duration) time.Duration { return d }, // no randomness: always sleeps the full longDelay if not interrupted
+		sleep:       ctxSleep,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

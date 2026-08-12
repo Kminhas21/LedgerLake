@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -697,6 +700,85 @@ func TestIngestor_ConsecutiveFailures_TracksStallAndRecovery(t *testing.T) {
 	require.NoError(t, ing.processBlock(context.Background(), head))
 	assert.Equal(t, float64(0), testutil.ToFloat64(m.ConsecutiveFailures),
 		"must reset to zero the instant a head succeeds, not merely stop climbing")
+}
+
+// newAlways429Server starts an httptest server that answers every request
+// with HTTP 429, modelling a PERSISTENT outage rather than a blip that
+// clears within a retry budget -- the case the blind-spot below depends on.
+func newAlways429Server(t *testing.T) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestIngestor_ConsecutiveFailures_MovesDuringAPersistentOutageThroughTheRealRetryPath
+// is the fix for round 1's finding: ConsecutiveFailures is written from
+// processBlock's own return path, and retry.go's first version had no
+// attempt limit, so a single retryable RPC call that never self-cleared
+// would hold processBlock inside that one call for the outage's entire
+// duration -- during which the gauge stayed frozen and no per-head ERROR
+// log ever fired, because processBlock never returned. This is the
+// specific gap TestIngestor_ConsecutiveFailures_TracksStallAndRecovery
+// above cannot see: it drives failures through sink.onBlockErr, which sits
+// entirely above internal/chain/retry.go in the call stack.
+//
+// This test drives a REAL *Client -- not fakeRPCClient -- wired to an
+// httptest server that always answers 429, so dispatchBlock's real
+// i.client.Logs call goes through the real retrier.do. It reproduces the
+// reviewer's own repro methodology (a real Client against an always-429
+// server) and extends it across two calls to prove the fix, not just the
+// bug: the gauge must move on the FIRST call (proving the call returns
+// instead of hanging) and again on a SECOND call against the still-ongoing
+// outage (proving visibility is restored for the outage's duration, not
+// just its opening moment).
+func TestIngestor_ConsecutiveFailures_MovesDuringAPersistentOutageThroughTheRealRetryPath(t *testing.T) {
+	srv := newAlways429Server(t)
+
+	httpClient, err := ethclient.DialContext(context.Background(), srv.URL)
+	require.NoError(t, err)
+	t.Cleanup(httpClient.Close)
+
+	// A small, fast budget -- this test asserts the CALL is bounded, not
+	// that it uses the production-scale delays TestClient_BlockByNumber_*
+	// already covers.
+	client := &Client{http: httpClient, retry: retrier{
+		base: time.Millisecond, capAt: 5 * time.Millisecond, maxAttempts: 3,
+		jitter: func(d time.Duration) time.Duration { return d }, sleep: ctxSleep,
+	}}
+
+	sink := &fakeSink{}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+	reg := prometheus.NewRegistry()
+	m := metrics.NewIndexerMetrics(reg)
+	ing.SetMetrics(m)
+
+	head := &Block{Number: 1, Hash: "0xb1", ParentHash: "0xb0", Timestamp: time.Now()}
+
+	// Call 1: dispatchBlock's i.client.Logs call retries against the
+	// always-429 server, exhausts its bounded budget, and processBlock
+	// must return -- not block for the outage's real duration, which in
+	// production could be minutes or hours.
+	start := time.Now()
+	err = ing.processBlock(context.Background(), head)
+	elapsed := time.Since(start)
+	require.Error(t, err, "a persistent 429 must eventually surface as an error, not succeed")
+	assert.Less(t, elapsed, 2*time.Second,
+		"processBlock must return within its bounded retry budget, not block for the outage's duration (took %s)", elapsed)
+	assert.Equal(t, float64(1), testutil.ToFloat64(m.ConsecutiveFailures),
+		"the stall gauge must move the instant this call returns -- an unbounded internal retry left it frozen for the whole outage")
+
+	// Call 2: the outage is STILL ongoing -- nothing about the server
+	// changed. The gauge must keep moving on every subsequent call, not
+	// only the first, proving visibility is restored for the life of a
+	// persistent outage rather than a one-time reading.
+	err = ing.processBlock(context.Background(), head)
+	require.Error(t, err)
+	assert.Equal(t, float64(2), testutil.ToFloat64(m.ConsecutiveFailures),
+		"must keep moving on a second call against the same still-failing endpoint")
 }
 
 // TestIngestionLag_ComputesBlocksBehindHead drives the pure helper directly

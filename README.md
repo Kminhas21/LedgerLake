@@ -765,14 +765,22 @@ section is honest.
    Base, since a rate-limited key would burn quota without proving anything
    a test cannot. `internal/chain.Client` now retries only HTTP 429/5xx with
    exponential backoff and full jitter, honoring context cancellation so
-   shutdown stays prompt even mid-backoff; and
-   `ledgerlake_ingestor_consecutive_failures` (see
-   [Metrics](#metrics-two-processes-two-registries)) is a gauge that climbs
-   on repeated failed heads and resets to zero the instant one succeeds —
-   the signal `ledgerlake_ingestion_lag_blocks` alone could not give,
-   because a real backlog draining and a permanent wedge both look like an
-   elevated, non-zero lag. Backfill's own resumability — a failure partway
-   through a gap must not force re-fetching the blocks that already
+   shutdown stays prompt even mid-backoff, **bounded to 5 attempts per
+   call**: a first version retried without limit, which fixed the incident
+   but opened a narrower blind spot a review round caught — a single call
+   whose failure never self-clears would hold `Ingestor.processBlock`
+   blocked for the whole outage, freezing every metric and log line that
+   only fires when it returns. Each call now gives up after its bounded
+   budget and returns an error like any other; the next chain head starts a
+   fresh budget, so a sustained outage is retried in short, backed-off
+   bursts roughly once per head rather than either a thundering herd or a
+   silent, unbounded hang. And `ledgerlake_ingestor_consecutive_failures`
+   (see [Metrics](#metrics-two-processes-two-registries)) is a gauge that
+   climbs on repeated failed heads and resets to zero the instant one
+   succeeds — the signal `ledgerlake_ingestion_lag_blocks` alone could not
+   give, because a real backlog draining and a permanent wedge both look
+   like an elevated, non-zero lag. Backfill's own resumability — a failure
+   partway through a gap must not force re-fetching the blocks that already
    succeeded — turned out to already be correct (the cursor advances
    per-block, not once per call); this run is what motivated writing the
    test that pins it down, not a code change to it.
@@ -836,7 +844,7 @@ the current shape.
 | `internal/store/swap_events.go` | The four commit-log operations; why a restore is not an append |
 | `internal/store/reorg_store.go` | Orphaning under a concurrent finalizer; why `ResumePoint` ≠ `MAX(block_number)` |
 | `internal/chain/reorg.go` | Two-pointer ancestor walk, fetch-by-hash, the four sentinels |
-| `internal/chain/retry.go` | Why only 429/5xx are retried, exponential backoff with full jitter, why it lives in the RPC client rather than the ingestor loop |
+| `internal/chain/retry.go` | Why only 429/5xx are retried, exponential backoff with full jitter, why the retry budget is bounded per call rather than per outage |
 | `internal/chain/pipeline.go` | One transaction per head; why a `ReorgEvent` is once-only |
 | `internal/store/promote.go` | Tier-boundary inclusivity; why the finalized `UPDATE` must run before the safe one |
 | `internal/chain/promote.go` | Watermarks over a confirmation count; fail loudly on an unsupported tag |

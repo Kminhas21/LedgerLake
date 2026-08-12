@@ -24,6 +24,35 @@ const retryBaseDelay = 250 * time.Millisecond
 // the limit tripped.
 const retryMaxDelay = 30 * time.Second
 
+// retryMaxAttempts bounds how many times a SINGLE retrier.do call will call
+// fn before giving up and returning the last (still-retryable) error to its
+// caller, instead of retrying for as long as ctx allows.
+//
+// This exists because of a blind spot the first version of this file had:
+// with no attempt limit, one persistently-failing call (a real provider
+// outage, not a self-clearing rate-limit blip) would hold Client.BlockByNumber
+// / .Logs / etc. -- and therefore Ingestor.processBlock, which calls them
+// synchronously -- blocked for the ENTIRE outage. During that window
+// nothing else in the ingestor runs: IngestionLag and ConsecutiveFailures
+// (internal/metrics) are only written from processBlock's own return path,
+// so they stay frozen at whatever they read before the call, and runOnce
+// never gets to log its per-head ERROR line, because processBlock never
+// returns. The exact regression: before backoff existed, a persistent
+// failure was noisy (one ERROR per head) but observable; an earlier version
+// of backoff made the identical failure silent and metrics-healthy-looking
+// for the outage's whole duration -- worse than what this task replaced.
+//
+// Bounding attempts fixes it by forcing processBlock to return periodically
+// regardless of whether the underlying failure has cleared, which is what
+// lets the existing per-call metric/log machinery do its job: each bounded
+// attempt-burst still absorbs an ordinary rate-limit blip via real backoff
+// (see retryBaseDelay/retryMaxDelay), and a failure that outlasts the
+// budget surfaces to the caller instead of being retried in silence. The
+// next head's processBlock call starts a fresh budget and tries again --
+// across a sustained outage this looks like a bounded burst of retries
+// roughly once per arriving head, not one unbroken retry loop.
+const retryMaxAttempts = 5
+
 // isRetryableRPCError reports whether err is worth retrying: an HTTP 429
 // (rate limited) or 5xx (provider-side failure) response. Both are
 // conditions on the RPC PROVIDER's side, not the request's -- retrying a
@@ -119,13 +148,14 @@ func ctxSleep(ctx context.Context, d time.Duration) error {
 // fighting randomness; production always goes through newRetrier.
 type retrier struct {
 	base, capAt time.Duration
+	maxAttempts int
 	jitter      func(time.Duration) time.Duration
 	sleep       func(ctx context.Context, d time.Duration) error
 }
 
 // newRetrier builds a retrier with production defaults.
 func newRetrier() retrier {
-	return retrier{base: retryBaseDelay, capAt: retryMaxDelay, jitter: fullJitter, sleep: ctxSleep}
+	return retrier{base: retryBaseDelay, capAt: retryMaxDelay, maxAttempts: retryMaxAttempts, jitter: fullJitter, sleep: ctxSleep}
 }
 
 // effective fills in production defaults for any zero-value field, so a
@@ -141,6 +171,9 @@ func (r retrier) effective() retrier {
 	if r.capAt <= 0 {
 		r.capAt = retryMaxDelay
 	}
+	if r.maxAttempts <= 0 {
+		r.maxAttempts = retryMaxAttempts
+	}
 	if r.jitter == nil {
 		r.jitter = fullJitter
 	}
@@ -151,32 +184,45 @@ func (r retrier) effective() retrier {
 }
 
 // do calls fn, retrying with exponential backoff and full jitter for as
-// long as fn's error is retryable (isRetryableRPCError) and ctx allows. A
-// non-retryable error, or a success, returns immediately -- retrying
-// something backoff cannot fix would turn a permanent failure into a loop
-// that never terminates, which is the inverse of this function's job.
+// long as fn's error is retryable (isRetryableRPCError), ctx allows, AND
+// the attempt budget (maxAttempts) is not exhausted. A non-retryable
+// error, or a success, returns immediately -- retrying something backoff
+// cannot fix would turn a permanent failure into a loop that never
+// terminates, which is the inverse of this function's job.
 //
-// The retry has no attempt limit: it keeps trying, at the capped delay,
-// for as long as ctx stays alive. That is deliberate -- a rate limit is
-// recoverable the moment the provider's window resets, and giving up after
-// N attempts would just reproduce the "logged and never revisited" half of
-// the 2026-08-12 incident one layer up. What bounds it is the caller's own
-// context: cancel ctx (SIGTERM, a request deadline) and do returns on the
-// next ctxSleep or fn call, not after riding out whatever delay it was
-// mid-sleep on.
+// The budget is what makes this safe to call from inside
+// Ingestor.processBlock: without one, a single call whose failure never
+// self-clears (a real provider outage, a revoked key) would block the
+// caller for the outage's entire duration -- see retryMaxAttempts's doc
+// comment for the exact blind spot that created (metrics and per-head
+// logging both go silent because the caller they're written from never
+// gets to return). Exhausting the budget still returns an error, wrapped
+// to say so, rather than pretending to succeed; the caller decides what to
+// do with it exactly as it would with any other retryable-but-now-given-up
+// failure. A fresh call (the next head, the next backfill iteration) gets
+// its own fresh budget and its own fresh backoff sequence starting at
+// attempt 0 -- so a sustained outage is retried in bounded bursts roughly
+// once per caller invocation, not one unbroken loop.
 func (r retrier) do(ctx context.Context, fn func() error) error {
 	r = r.effective()
-	for attempt := 0; ; attempt++ {
-		err := fn()
+	var err error
+	for attempt := 0; attempt < r.maxAttempts; attempt++ {
+		err = fn()
 		if err == nil || !isRetryableRPCError(err) {
 			return err
 		}
 		if ctx.Err() != nil {
 			return err
 		}
+		if attempt == r.maxAttempts-1 {
+			// Budget exhausted on this very attempt: no point computing or
+			// sleeping a delay nothing will use.
+			break
+		}
 		delay := r.jitter(backoffDelay(attempt, r.base, r.capAt))
 		if serr := r.sleep(ctx, delay); serr != nil {
 			return fmt.Errorf("chain: retry: %w (last attempt failed: %v)", serr, err)
 		}
 	}
+	return fmt.Errorf("chain: retry: gave up after %d attempts, still retryable: %w", r.maxAttempts, err)
 }
