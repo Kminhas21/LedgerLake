@@ -579,9 +579,9 @@ lag elevated, but only a wedge leaves this nonzero.
 `prometheus.yml` in the repo root scrapes both targets. The `:8080`
 exposition above was captured from a running process; the `:9100` names come
 from `internal/metrics` and its tests. `cmd/indexer`'s `:9100` listener was
-up during the live Base run (see [Limitations](#limitations) #1), but
-nothing has scraped it — Prometheus itself has never started here (see
-[Limitations](#limitations) #8).
+up during the live Base run (see [Limitations](#limitations) #1), but was
+not running when Prometheus itself was finally started (Task 17) — see
+[Limitations](#limitations) #8 for what that run did and did not prove.
 
 ---
 
@@ -822,23 +822,42 @@ section is honest.
    populated and walkable (see [Concurrency control](#concurrency-control)),
    but it does not detect or reject conflicting writers — there is exactly
    one writer, so nothing there to detect.
-8. **Prometheus and Grafana have never successfully started here.** Both are
-   defined in `docker-compose.yml` and `prometheus.yml` targets both
-   processes, but image pulls failed in this environment and neither has
-   been seen running. The metric definitions and the `/metrics` endpoints
-   are tested; the dashboards are not.
-9. **k3s manifests exist but have never been applied to a cluster; Grafana
-   dashboards still do not exist.** `deploy/k3s/` (Task 16) has a
-   Namespace, a migrations Job, and Deployments/Service for both binaries,
-   plus a `Dockerfile` at the repo root — there was none before — so the
-   manifests reference an image that can actually be built. `docker build`
-   was verified locally (both binaries compiled, the resulting image ran
-   and failed exactly as expected on missing config); see
-   `deploy/k3s/README.md`'s Verification section. There is no k3s cluster,
-   or any Kubernetes cluster, in the environment this was written in, so
-   nothing has been applied, no Job has run against a real database, and no
-   Deployment has ever reached Ready. Grafana dashboards were scoped
-   separately as Task 17 stretch work and were not started.
+8. **Prometheus has now started here; Grafana still has not.** Task 17
+   retried the image pulls that previously failed outright with a CDN `EOF`.
+   `prom/prometheus:latest` pulled successfully (on the second attempt), and
+   `docker compose up -d prometheus` then ran for real: `job=api`
+   (`host.docker.internal:8080`, `cmd/api` running against the local
+   Postgres holding real ingested data) reported `health: up`; `job=indexer`
+   correctly reported `health: down` with a connection-refused error, since
+   `cmd/indexer` was deliberately not started (it needs the rate-limited
+   live Base RPC key). All eight of `grafana/dashboard.json`'s panel queries
+   were then run individually against this live Prometheus via its HTTP
+   query API and returned `status: "success"` — real proof the PromQL is
+   valid, not just that the JSON parses. `grafana/grafana:latest` and a
+   pinned `11.3.0` did not pull after roughly 35 attempts across both tags —
+   every attempt failed on a different blob with the same CDN `EOF` schema
+   pulls hit before, consistently enough (six in a row on the exact same
+   blob digest at one point) that this reads as a real, current outage for
+   that image specifically, not the flakiness that resolved itself for
+   Prometheus. The container used for this run was stopped and removed
+   afterward, per this task's own cleanup requirement; nothing was left
+   running beyond the pre-existing `ledgerlake-postgres`. Net effect:
+   `grafana/dashboard.json` (Task 17) is structurally valid and its queries
+   are proven against a live Prometheus scraping this project's real
+   metrics, but the dashboard itself has never been opened in an actual
+   Grafana UI — no panel has ever been visually rendered.
+9. **k3s manifests exist but have never been applied to a cluster.**
+   `deploy/k3s/` (Task 16) has a Namespace, a migrations Job, and
+   Deployments/Service for both binaries, plus a `Dockerfile` at the repo
+   root — there was none before — so the manifests reference an image that
+   can actually be built. `docker build` was verified locally (both
+   binaries compiled, the resulting image ran and failed exactly as expected
+   on missing config); see `deploy/k3s/README.md`'s Verification section.
+   There is no k3s cluster, or any Kubernetes cluster, in the environment
+   this was written in, so nothing has been applied, no Job has run against
+   a real database, and no Deployment has ever reached Ready.
+   `grafana/dashboard.json` (Task 17) exists now — see #8 for exactly what
+   was and was not verified about it.
 10. **Single pool, single chain, no auth, no pagination beyond the row cap.**
     All deliberate scope choices for a project meant to demonstrate the
     ledger semantics rather than operate a service.

@@ -1,0 +1,280 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "The Prometheus instance scraping cmd/indexer (:9100, job=\"indexer\") and cmd/api (:8080, job=\"api\") per prometheus.yml. No Postgres datasource is used by this dashboard -- see the note on the bottom text panel for why.",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "__requires": [
+    {
+      "type": "grafana",
+      "id": "grafana",
+      "name": "Grafana",
+      "version": "10.0.0"
+    },
+    {
+      "type": "datasource",
+      "id": "prometheus",
+      "name": "Prometheus",
+      "version": "1.0.0"
+    },
+    {
+      "type": "panel",
+      "id": "timeseries",
+      "name": "Time series",
+      "version": ""
+    },
+    {
+      "type": "panel",
+      "id": "stat",
+      "name": "Stat",
+      "version": ""
+    },
+    {
+      "type": "panel",
+      "id": "text",
+      "name": "Text",
+      "version": ""
+    }
+  ],
+  "id": null,
+  "uid": "ledgerlake-overview",
+  "title": "LedgerLake Overview",
+  "description": "Operational view of LedgerLake's two processes: cmd/indexer (job=indexer, :9100) following Base L2 and resolving reorgs, and cmd/api (job=api, :8080) serving the commit log and view rollout state. Built only from metrics internal/metrics actually exports and writes -- no panel here can be permanently empty by construction. See the bottom text panel for what was deliberately left out and why.",
+  "tags": ["ledgerlake"],
+  "timezone": "browser",
+  "editable": true,
+  "graphTooltip": 1,
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "30s",
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Reorgs detected, by depth bucket",
+      "description": "increase() of ledgerlake_reorgs_detected_total{job=\"indexer\"} -- a counter, so the raw value only ever climbs and the rate/increase is what's meaningful. depth_bucket \"0\" and \"1\" are the ordinary case (a one-block tip replacement). Any count in the \"65+\" bucket means a reorg deeper than REORG_LOOKBACK (default 64) -- the pipeline halts on ErrNoCommonAncestor rather than guess, so a nonzero \"65+\" series is the single most alert-worthy signal on this whole dashboard: it means cmd/indexer is not merely behind, it has stopped. Gaps in the line are left as gaps (spanNulls: false) -- a gap here means the indexer's :9100 listener was unreachable for that interval, not that zero reorgs happened.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 16, "x": 0, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "barAlignment": 0,
+            "spanNulls": false,
+            "fillOpacity": 40,
+            "stacking": { "mode": "normal", "group": "A" }
+          }
+        },
+        "overrides": [
+          {
+            "matcher": { "id": "byRegexp", "options": ".*65\\+.*" },
+            "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "red" } }]
+          }
+        ]
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "increase(ledgerlake_reorgs_detected_total{job=\"indexer\"}[$__rate_interval])",
+          "legendFormat": "depth {{depth_bucket}}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Ingestor stall signal (consecutive failures)",
+      "description": "ledgerlake_ingestor_consecutive_failures{job=\"indexer\"}: chain heads in a row processBlock has failed to fully ingest, reset to 0 the instant one succeeds. 0 is the only healthy steady-state value -- this is what a 2026-08-12 incident was missing: a rate-limited RPC endpoint was retried every head for four days and IngestionLag alone looked identical to a real backlog draining. Any nonzero reading for more than a few minutes means the indexer has not landed a single head in that many tries, independent of how wide the backlog looks.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 0 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "noValue": "no scrape yet",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "background",
+        "graphMode": "area",
+        "justifyMode": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "ledgerlake_ingestor_consecutive_failures{job=\"indexer\"}",
+          "legendFormat": "consecutive failures"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Ingestion lag (blocks)",
+      "description": "ledgerlake_ingestion_lag_blocks{job=\"indexer\"} -- blocks pending strictly *ahead of* the head just processed, not seconds, not a backlog-to-catch-up count. 0 is the ordinary, healthy reading on Base's roughly one-block cadence. A single elevated reading is expected and self-resolving (a coalesced WebSocket notification); only a value that stays elevated across several consecutive heads is the real signal -- pair this with the stall-signal panel to tell \"draining a real backlog\" (this climbs, stall signal stays 0) from \"wedged\" (this climbs, stall signal climbs too). Gaps are left as gaps, not connected or zeroed.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "spanNulls": false, "fillOpacity": 10, "axisLabel": "blocks" }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "ledgerlake_ingestion_lag_blocks{job=\"indexer\"}",
+          "legendFormat": "lag"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Rows orphaned by resolved reorgs (increase)",
+      "description": "increase() of ledgerlake_rows_orphaned_total{job=\"indexer\"} -- moves in lockstep with the reorg counter (same commit, same call site) but answers a different question: not how often reorgs happen but how much data each one actually touched. A value that grows much faster than the reorg count on the panel to the left means individual reorgs are orphaning unusually wide ranges, worth knowing even when the reorg count alone looks unremarkable. Gaps are left as gaps.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "bars", "spanNulls": false, "fillOpacity": 40 }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "increase(ledgerlake_rows_orphaned_total{job=\"indexer\"}[$__rate_interval])",
+          "legendFormat": "rows orphaned"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Confidence watermarks (safe / finalized height)",
+      "description": "ledgerlake_confidence_safe_height and ledgerlake_confidence_finalized_height (job=\"indexer\") -- the connected Base node's own \"safe\" and \"finalized\" tags as of the last promotion pass (PROMOTION_INTERVAL, default 1m), not a confirmation-count guess. Both read 0 until the promoter has run at least once. finalized should trail safe by minutes, following L1 finality; rows at or below the finalized line are immutable (migrations/002's CHECK). If safe stops advancing while ingestion lag stays healthy, the node itself has stopped moving its tag -- not an indexer problem. Gaps are left as gaps.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 16 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "spanNulls": false, "fillOpacity": 0, "axisLabel": "block height" }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "ledgerlake_confidence_safe_height{job=\"indexer\"}",
+          "legendFormat": "safe"
+        },
+        {
+          "refId": "B",
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "ledgerlake_confidence_finalized_height{job=\"indexer\"}",
+          "legendFormat": "finalized"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "stat",
+      "title": "View rollout percentage",
+      "description": "ledgerlake_view_rollout_pct{job=\"api\"}, labelled view_name/version -- the current canary rollout percentage of a materialized view definition, moved only by POST /views/{name}/promote. A series is deliberately removed, not zeroed, the moment a version reaches rolled_back (internal/metrics doc comment): 0% would be indistinguishable from \"just registered, not yet promoted\", so absence is the only honest way to represent a version that was pulled. If nothing appears here, either no view has been registered/promoted yet, or every promoted version has since been rolled back -- check GET /views for the authoritative rollout state, this panel cannot distinguish the two absent cases from each other.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 16 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "min": 0,
+          "max": 100,
+          "noValue": "no live rollout (none promoted yet, or all rolled back)",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [{ "color": "blue", "value": null }]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false },
+        "orientation": "auto",
+        "textMode": "auto",
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "ledgerlake_view_rollout_pct{job=\"api\"}",
+          "legendFormat": "{{view_name}} v{{version}}"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Commit log size (rows)",
+      "description": "ledgerlake_commit_log_size{job=\"api\"} -- a scrape-time COUNT(*) against commit_log, this project's append-only version history for swap_events. commit_log rows are never UPDATEd or DELETEd, so this can only grow or plateau; a plateau means no ingestion activity (or the indexer is down -- cross-check the stall-signal panel), and any drop would mean data loss, not a metric artifact. A scrape that cannot reach the database reports an invalid metric rather than a silent gap looking like an empty table -- see RegisterCommitLogSize's doc comment in internal/metrics/metrics.go.",
+      "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 24 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": { "drawStyle": "line", "spanNulls": false, "fillOpacity": 15, "axisLabel": "rows" }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
+          "expr": "ledgerlake_commit_log_size{job=\"api\"}",
+          "legendFormat": "commit_log rows"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "text",
+      "title": "What this dashboard deliberately does not show",
+      "gridPos": { "h": 6, "w": 24, "x": 0, "y": 32 },
+      "options": {
+        "mode": "markdown",
+        "content": "**No `view_output` panel, and no Postgres datasource.** An earlier brief for this dashboard asked for a rolling-volume/price graph over `view_output.value` and a Prometheus metric named `ledgerlake_view_compute_lag_seconds`. Neither exists to query:\n\n- `ledgerlake_view_compute_lag_seconds` was deleted in Task 14 on purpose -- nothing in this codebase recomputes `view_output` on a schedule, so the metric would have measured staleness against a recompute that never happens and would have been permanently absent. See `internal/metrics/metrics.go`'s package doc comment.\n- `view_output` is a Postgres table, not a Prometheus series -- Prometheus cannot query it at all, so the brief's Prometheus panel for it could never have returned data.\n- Adding a Postgres datasource instead does not fix this: `migrations/004_views.up.sql` says outright that *no code writes to `view_output` yet, and no refresh job exists* -- confirmed by README's own Limitations #6. A SQL panel against `view_output` would be empty in every environment this dashboard could ever be pointed at, for the same reason Defect 1 in this task's brief called out: a panel that always reads empty looks healthy while measuring nothing.\n\nThis dashboard is built only from the seven metrics `internal/metrics` actually has a writer for (`ledgerlake_reorgs_detected_total`, `ledgerlake_rows_orphaned_total`, `ledgerlake_ingestion_lag_blocks`, `ledgerlake_ingestor_consecutive_failures`, `ledgerlake_confidence_safe_height`, `ledgerlake_confidence_finalized_height` from `job=\"indexer\"`; `ledgerlake_view_rollout_pct` and `ledgerlake_commit_log_size` from `job=\"api\"`) -- every panel above can show real data the moment both binaries are running, and none of them can be permanently, structurally empty."
+      }
+    }
+  ],
+  "templating": { "list": [] },
+  "annotations": { "list": [] }
+}
