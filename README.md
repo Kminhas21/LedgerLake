@@ -10,9 +10,10 @@ real, free, continuously-running sources that genuinely rewrites its own
 history, so the correction path can be exercised instead of imagined.
 
 **Status:** every subsystem below is implemented and tested against a live
-Postgres. It has **never been run against live Base** — there are no RPC
-credentials in the environment it was built in. See
-[Limitations](#limitations), which is specific about what is proven and how.
+Postgres, and `cmd/indexer` has now also run once against live Base
+mainnet — a ~100-second smoke test, 62 blocks and 6 real Swap events, zero
+errors. See [Limitations](#limitations), which is specific about what that
+run does and does not prove.
 
 ---
 
@@ -326,15 +327,18 @@ finalized data is a correct, loud halt (`Pipeline.Resume` already handles
 this exact case — see the crash-recovery tests), not a bug this task had to
 work around.
 
-**Not verified against a live Base node.** Base is an OP-Stack chain and
-both tags are documented as supported by op-geth/op-node, but there were no
-RPC credentials in this environment (see [Limitations](#limitations) #1),
-so that claim has not been checked here. What is tested, against a live
-Postgres: the tier boundary is exact at both watermarks, a finalized row
-survives a later pass reporting a lower watermark, an orphaned row is never
-promoted at any tier, the two tables agree after a pass, a failing pass
-does not stop later ticks, and the tag-unsupported path fails with a
-distinguishable error rather than silently substituting anything.
+**Verified against a live Base node.** A live pass against Base mainnet
+returned `latest` 49694169, `safe` 49694144 (25 blocks / ~50s behind head),
+`finalized` 49693581 (588 blocks / ~20min behind head) — both tags
+supported and correctly ordered, which is what this whole design rests on.
+The same run reported `blocks_to_safe=27`, `swap_events_to_safe=1`, and
+moved the tier distribution from all-`unsafe` to `safe=27 / unsafe=48`. What
+is tested, against a live Postgres with a scripted `TagFetcher`: the tier
+boundary is exact at both watermarks, a finalized row survives a later pass
+reporting a lower watermark, an orphaned row is never promoted at any tier,
+the two tables agree after a pass, a failing pass does not stop later
+ticks, and the tag-unsupported path fails with a distinguishable error
+rather than silently substituting anything.
 
 ---
 
@@ -435,8 +439,10 @@ a leaked DSN can never surface in a response body.
 > The responses below were captured from a real run of `cmd/api` against a
 > local Postgres holding only test-suite fixtures. Hashes like
 > `0xblock1-canonical-0` are fixtures, not chain data; JSON is wrapped for
-> width but otherwise verbatim. This system has never been pointed at live
-> Base.
+> width but otherwise verbatim. `cmd/api` has still only been exercised
+> against these fixtures — the live Base run (see
+> [Limitations](#limitations) #1) drove `cmd/indexer` end to end, not this
+> HTTP layer.
 
 ```console
 $ curl -s localhost:8080/events
@@ -560,8 +566,10 @@ promoter has run at least once.
 
 `prometheus.yml` in the repo root scrapes both targets. The `:8080`
 exposition above was captured from a running process; the `:9100` names come
-from `internal/metrics` and its tests — `cmd/indexer` refuses to start
-without RPC credentials, so that listener has never been scraped here.
+from `internal/metrics` and its tests. `cmd/indexer`'s `:9100` listener was
+up during the live Base run (see [Limitations](#limitations) #1), but
+nothing has scraped it — Prometheus itself has never started here (see
+[Limitations](#limitations) #8).
 
 ---
 
@@ -669,10 +677,19 @@ is `.env.example`.
 
 **Why two RPC URLs.** HTTP is request/response and cannot push. Following
 the chain means subscribing to `newHeads`, which needs the WebSocket. The
-HTTP endpoint answers point queries: fetch block N, fetch logs in a range,
+HTTP endpoint answers point queries: fetch block N, fetch a block's logs,
 and — during a reorg — walk back by hash. Alchemy's free tier gives both a
 `wss://` and an `https://` URL for Base mainnet in one key (Infura,
 QuickNode and others work the same way).
+
+**`Client.Logs` takes a block range but is only ever called with one block.**
+Alchemy's free tier caps `eth_getLogs` at a 10-block range (error `-32600`).
+The sole call site, `dispatchBlock` in `internal/chain/ingestor.go`, always
+passes `fromBlock == toBlock`, and backfill loops per block rather than
+requesting a range — so the indexer is free-tier-safe by construction, not
+by an explicit check. That is fragile in one specific way: "optimizing"
+backfill into a wide range query would work in testing and then fail on the
+first gap wider than 10 blocks.
 
 **`REORG_LOOKBACK` is the consequential knob.** It bounds how deep a reorg
 can be before the pipeline halts rather than guessing. Base reorgs are
@@ -700,35 +717,51 @@ true tier; neither changes correctness.
 Stated plainly, because the claims above are only worth anything if this
 section is honest.
 
-1. **This has never run against live Base.** No RPC credentials existed in
-   the environment it was built in. `chain.Client.Logs()` and the `newHeads`
-   subscription have never executed against a real node —
-   `internal/chain.TestNew_Succeeds` has skipped in every run since it was
-   written. The client's log-decoding and conversion logic is unit-tested;
-   its behaviour against a real node is not.
-2. **No real reorg has ever been observed by this code.** Reorg handling is
-   proven against a live Postgres with a scripted RPC fake, across crash
-   recovery, competing forks, and an original-chain-wins re-adoption. That
-   is a strong claim and a different one from "validated in production."
+1. **Run once against live Base mainnet — a smoke test, not a soak.** With
+   real Alchemy credentials, `cmd/indexer` ran for ~100 seconds against Base
+   and ingested 62 blocks, 6 Swap events, and 7 `commit_log` rows, with zero
+   errors and zero warnings. `internal/chain.TestNew_Succeeds` passed
+   (0.33s) for the first time in the project's history — the chain client
+   genuinely connects over both WebSocket and HTTP.
+
+   | Check | Result |
+   |---|---|
+   | `eth_chainId` | `0x2105` = 8453, matches `chain.BaseMainnetChainID` |
+   | Block tags | `latest` 49694169, `safe` 49694144 (25 blocks behind), `finalized` 49693581 (588 blocks behind) — correctly ordered |
+   | `POOL_ADDRESS` | confirmed actively trading on the live pool |
+   | `SwapEventTopic` | matched a real log — never checked before; had been hardcoded from the event signature |
+   | Swap log `data` | 320 hex chars = 5 × 32-byte words, as the decoder expects |
+   | `commit_log` version chain | unbroken on production data: 1 (NULL parent, root) → 2 → 3 → 4 → 5 → 6 → 7 |
+   | Price math (block 49694791) | `amount0=+93113684699098`, `amount1=-178317`, opposite signs as required; from-amounts and from-tick derivations both land near $1,915–1,919/WETH, confirming token ordering and ×10^12 scaling |
+
+   Nothing has run for 24 hours, and no `cmd/api` request has ever been
+   served from this data — see the note above the `curl` examples in
+   [HTTP API](#http-api).
+2. **No real Base reorg has ever been observed by this code.** The
+   ~100-second live run above saw none either — Base reorgs are shallow and
+   infrequent, and a run that short gives one little chance to occur. Reorg
+   handling is proven against a live Postgres with a scripted RPC fake,
+   across crash recovery, competing forks, and an original-chain-wins
+   re-adoption. That is a strong claim and a different one from "validated
+   in production."
 3. **`AS OF` is not `VERSION AS OF`.** It truncates the current canonical
    chain at a height. A row orphaned by a later reorg does not reappear. See
    the time-travel section — this is a schema-level limit, not a to-do.
 4. **Replay is count-granular.** The invariant holds; per-row reconstruction
    from the log is impossible with this schema.
-5. **Confidence tier promotion exists but is unverified against a live Base
-   node.** `internal/chain.ConfidencePromoter`, wired into `cmd/indexer` on
-   its own `PROMOTION_INTERVAL` timer, advances `unsafe → safe →
-   finalized` on `swap_events` and `blocks` from the connected node's own
+5. **Confidence tier promotion is now verified against a live Base node.**
+   `internal/chain.ConfidencePromoter`, wired into `cmd/indexer` on its own
+   `PROMOTION_INTERVAL` timer, advances `unsafe → safe → finalized` on
+   `swap_events` and `blocks` from the connected node's own
    `"safe"`/`"finalized"` `eth_getBlockByNumber` tags — see [Confidence
-   tier promotion](#confidence-tier-promotion). The tier-boundary,
-   monotonicity, canonical-only, and both-tables-agree guarantees are
-   proven against a live Postgres with a scripted `TagFetcher`. What is
-   **not** proven: whether a real Base node actually answers both tags the
-   way op-geth/op-node document — there were no RPC credentials in this
-   environment (see #1 above), so `Client.BlockByTag`'s live round trip has
-   never executed. If a tag is unsupported, the promoter fails that pass
-   loudly (`ErrTagUnsupported`) rather than guessing; it does not fall back
-   to a confirmation-count heuristic.
+   tier promotion](#confidence-tier-promotion) for the live numbers. The
+   tier-boundary, monotonicity, canonical-only, and both-tables-agree
+   guarantees are proven against a live Postgres with a scripted
+   `TagFetcher`. Not observed live: a row actually reaching `finalized` —
+   that tag lagged the tip by 588 blocks / ~20 minutes during the
+   ~100-second run, longer than the run lasted — and the tag-unsupported
+   fallback path (`ErrTagUnsupported`), which needs a node that lacks a
+   tag.
 6. **`view_output` is invalidated but never populated.** Reorg invalidation
    deletes overlapping windows in the reorg's own transaction. No refresh
    job writes windows, so `GET /views/{name}/output` returns `[]` in

@@ -431,6 +431,13 @@ func (i *Ingestor) restoreRewind(had bool, target uint64) {
 // than being dropped. That is deliberate: a loud, visible stall is
 // recoverable by a human, and silent data loss is not.
 func (i *Ingestor) dispatchBlock(ctx context.Context, b *Block) error {
+	// fromBlock == toBlock deliberately: Alchemy's free tier caps
+	// eth_getLogs at a 10-block range (error -32600), and Client.Logs does
+	// not know which tier is behind it. Fetching one block at a time keeps
+	// every caller free-tier-safe without either side having to track a
+	// provider's limits. Widening this to a real range for backfill speed
+	// would work fine in testing and then fail on the first gap wider than
+	// 10 blocks.
 	logs, err := i.client.Logs(ctx, b.Number, b.Number, i.poolAddr)
 	if err != nil {
 		return fmt.Errorf("getLogs %d: %w", b.Number, err)
