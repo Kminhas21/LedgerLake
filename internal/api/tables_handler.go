@@ -39,16 +39,25 @@ var tableRowCountQueries = map[string]string{
 }
 
 // tablesWithCommitHistory is the subset of tableRowCountQueries that
-// commit_log actually records versions for (migrations/001_init.up.sql
-// creates commit_log rows keyed by table_name, and only cmd/indexer's
-// pipeline writes them, for swap_events and blocks). materialized_views
-// and view_output have their own registry/audit trail instead (status,
-// rollout_pct and rollback_reason on materialized_views itself) and
-// commit_log has never recorded anything for either, so GetTable does not
-// pretend otherwise by querying commit_log for them.
+// commit_log actually records versions for. It has exactly one entry, and
+// that is not an oversight: commit_log versions the swap_events ledger and
+// nothing else. Every RecordCommit call in cmd/indexer's pipeline passes
+// the literal "swap_events" (chain.Pipeline's OnBlock and Resume), and
+// OnBlock's doc comment states the rule outright — "The blocks row itself
+// gets no commit_log entry" — because blocks is chain metadata driving
+// reorg handling and confidence promotion, not a versioned dataset.
+//
+// blocks was listed here until it was noticed that /tables/blocks
+// therefore ran a commit_log query that has never, in any environment,
+// matched a row: latest_commit was silently absent on every response while
+// this map claimed the endpoint reported it. materialized_views and
+// view_output have their own registry/audit trail instead (status,
+// rollout_pct and rollback_reason on materialized_views itself). An
+// endpoint that quietly omits a field it advertises is the same defect
+// class as a truncated result set, one axis over, so the claim was
+// narrowed to what a writer actually guarantees.
 var tablesWithCommitHistory = map[string]bool{
 	"swap_events": true,
-	"blocks":      true,
 }
 
 // tableInfo is GetTable's response body: enough to answer "is this table
@@ -69,9 +78,9 @@ type commitLogEntry struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-// GetTable reports one tracked table's current row count and, for the two
-// tables commit_log actually versions, the most recent entry recorded for
-// it.
+// GetTable reports one tracked table's current row count and, for the one
+// table commit_log actually versions, the most recent entry recorded for
+// it. See tablesWithCommitHistory for why that is one table and not five.
 func (s *Server) GetTable(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	countQuery, ok := tableRowCountQueries[name]

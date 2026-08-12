@@ -53,6 +53,30 @@ func TestGetTable_TableWithNoCommitHistoryOmitsIt(t *testing.T) {
 	assert.NotContains(t, rec.Body.String(), "latest_commit")
 }
 
+// TestGetTable_BlocksNeverReportsCommitHistory pins the contract
+// tablesWithCommitHistory's doc comment now states: commit_log versions the
+// swap_events ledger and nothing else. chain.Pipeline writes every one of
+// its commit_log rows with table_name 'swap_events' (see its OnBlock doc
+// comment: "The blocks row itself gets no commit_log entry"), so a
+// commit_log row naming 'blocks' is not something this system produces —
+// and /tables/blocks must not imply it does by querying for one.
+//
+// The row seeded below is therefore deliberately impossible in production:
+// it exists only to prove this endpoint does not go looking.
+func TestGetTable_BlocksNeverReportsCommitHistory(t *testing.T) {
+	s := openTestServer(t)
+	insertCommit(t, s.DB, "blocks", "append", 1, 1, 1)
+
+	rec := doRequest(s, http.MethodGet, "/tables/blocks", nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var got tableInfo
+	decodeBody(t, rec, &got)
+	assert.Equal(t, "blocks", got.Table)
+	assert.Nil(t, got.LatestCommit)
+	assert.NotContains(t, rec.Body.String(), "latest_commit")
+}
+
 // TestGetTable_UnknownTableReturns404WithoutTouchingSQL is the security
 // property this handler exists to enforce: a table name from the URL path
 // must never be spliced into a query, so an attempt to probe an arbitrary

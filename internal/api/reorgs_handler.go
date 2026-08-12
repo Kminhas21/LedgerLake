@@ -8,17 +8,38 @@ import "net/http"
 // the whole table.
 const reorgsLimit = 100
 
-// ListReorgs reports the commit_log rows a chain reorganization produces.
+// ListReorgs reports every commit_log row whose operation is 'rollback' or
+// 'restore', newest first.
 //
-// store.RecordCommit's doc comment defines what each operation means; the
-// two that matter here are 'rollback' (canonical rows taken out because
-// their fork lost — written by store.MarkOrphaned's caller) and 'restore'
-// (rows put back because the chain returned to that fork — written by
-// store.AppendSwapEvent's caller when a re-delivered log matches an
-// orphaned row). 'append' and 'schema_change' are ordinary forward
-// progress, not a reorg, so they are excluded — a caller asking "what has
-// reorged" should not have to filter routine ingestion out of the answer
-// themselves.
+// # This is not a reorg feed, and must not be read as one
+//
+// A reorg does produce these rows, but it is not the only thing that does.
+// chain.Pipeline.Resume's crash-recovery discard — history above the
+// contiguous resume point, which no longer has a verifiable provenance
+// after a crash — also writes operation='rollback', with a block range and
+// a row count, and nothing in the row distinguishes it from a rollback a
+// real fork caused. That is a deliberate schema-level decision, not a gap:
+// both events are "canonical rows stopped being canonical", which is
+// exactly what a rollback version means, and inventing a fifth operation to
+// separate them would make replaying the log harder for no gain to the
+// invariant it exists to guarantee.
+//
+// The consequence has to be stated wherever the rows are served, because it
+// is the trap a reader falls into on their first look at this endpoint:
+// **counting rollback rows here does not count reorgs.** That is the same
+// ruling internal/metrics records for ledgerlake_reorgs_detected_total,
+// which is incremented from the pipeline's own once-only reorg
+// notification precisely so it is not derived from this table. If the
+// question is "how often has this deployment reorged", the metric answers
+// it and this endpoint does not.
+//
+// What this endpoint is good for is the audit trail: every occasion on
+// which committed rows were withdrawn ('rollback') or reinstated
+// ('restore'), with the affected range, the row count, and the version's
+// place in its table's lineage. 'append' and 'schema_change' are ordinary
+// forward progress and are excluded, so a caller does not have to filter
+// routine ingestion out of the answer themselves. store.RecordCommit's doc
+// comment defines what each operation means.
 func (s *Server) ListReorgs(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.DB.QueryContext(r.Context(), `
 		SELECT version_id, table_name, operation, block_range_start, block_range_end,
