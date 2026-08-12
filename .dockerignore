@@ -1,0 +1,16 @@
+# Keeps the build context small and, more importantly, keeps .env (live
+# credentials -- see that file) out of it entirely. `docker build` sends its
+# whole context to the daemon before the first COPY runs; anything not
+# excluded here is readable by that transfer regardless of what the
+# Dockerfile later chooses to COPY.
+.git
+.env
+.superpowers
+docs
+deploy
+
+# Not needed inside the image: the Dockerfile only builds Go binaries.
+*.md
+docker-compose.yml
+prometheus.yml
+scripts

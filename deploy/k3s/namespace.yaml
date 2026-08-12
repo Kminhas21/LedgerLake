@@ -1,0 +1,8 @@
+# All LedgerLake resources live in this namespace, so `kubectl delete ns
+# ledgerlake` is the one command that tears the whole deployment back down
+# (the Secret and the migrations ConfigMap included -- see README.md's
+# "Teardown" section).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ledgerlake

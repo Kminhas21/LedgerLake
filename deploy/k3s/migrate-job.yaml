@@ -1,0 +1,86 @@
+# Gates startup: both cmd/indexer and cmd/api call store.VerifySchema at
+# boot and refuse to run against a database missing any of migrations/001-
+# 004 (see internal/store/schema.go and this project's README, "Migrations"
+# section) -- a pod started before this Job has completed will crash-loop
+# with a message naming the specific missing migration, not something
+# vaguer.
+#
+# This Job, not an init container on ingestor.yaml/api.yaml, applies them:
+#
+#   - migrations/*.up.sql already have their own idempotence guards (CREATE
+#     TABLE/INDEX IF NOT EXISTS, or a transactional drop/add pair) plus a
+#     postcondition check that fails loudly if a guard silently skipped
+#     real work -- see scripts/migrate.sh's header comment and the
+#     migration files themselves. That is what makes a Job -- run once,
+#     completes, can be re-run safely after a later `kubectl apply` adds a
+#     migration -- the right shape, rather than an init container that
+#     would re-run this on every pod restart for no benefit.
+#   - It reuses `postgres:16` (already the image docker-compose.yml runs
+#     for local Postgres, so it is a known-good source of a `psql` binary)
+#     rather than adding a third custom image just to hold one. The
+#     application image built from the repo Dockerfile is deliberately
+#     distroless (see that file's comment) and has no shell or psql to run
+#     this with.
+#   - The SQL itself is never duplicated into this YAML. It is mounted from
+#     a ConfigMap generated directly off migrations/*.sql at apply time
+#     (see README.md's "Deploy order" -- `kubectl create configmap
+#     ledgerlake-migrations --from-file=migrations`), so this Job can never
+#     drift from the real migration files the way a hand-copied inline
+#     script would the first time someone edited migrations/ and forgot to
+#     also edit this manifest.
+#
+# Run this once, and wait for it to reach Complete, before applying
+# ingestor.yaml or api.yaml. Re-run (delete + recreate, Jobs are immutable
+# once created) any time migrations/ gains a new file.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: ledgerlake-migrate
+  namespace: ledgerlake
+spec:
+  # A migration failure is a real problem an operator must see and fix, not
+  # something worth silently retrying a handful of times first -- each
+  # migration file is itself wrapped in BEGIN/COMMIT with ON_ERROR_STOP=1,
+  # so a failed file leaves the database exactly as it was, and retrying
+  # the same broken file three more times would not change that.
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: migrate
+          image: postgres:16
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ledgerlake-db
+                  key: database-url
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              shopt -s nullglob
+              files=(/migrations/*.up.sql)
+              if [ "${#files[@]}" -eq 0 ]; then
+                echo "no *.up.sql files found under /migrations -- was the ConfigMap created from the migrations/ directory?" >&2
+                exit 1
+              fi
+              # Sorted explicitly, not trusted from glob/ConfigMap key order --
+              # same reasoning as scripts/migrate.sh's own sort.
+              IFS=$'\n' sorted=($(printf '%s\n' "${files[@]}" | sort))
+              unset IFS
+              echo "applying ${#sorted[@]} migration(s)..."
+              for f in "${sorted[@]}"; do
+                echo "  -> ${f}"
+                psql "${DATABASE_URL}" -v ON_ERROR_STOP=1 -f "${f}"
+              done
+              echo "done."
+          volumeMounts:
+            - name: migrations
+              mountPath: /migrations
+              readOnly: true
+      volumes:
+        - name: migrations
+          configMap:
+            name: ledgerlake-migrations

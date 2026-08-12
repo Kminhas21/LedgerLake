@@ -16,11 +16,14 @@
 #   :8080). This is request-level metrics (commit_log size, etc.), not the
 #   ingestion metrics above.
 #
-# Both binaries run on the host, not in a container (see docker-compose.yml
-# -- there is no Dockerfile in this project). "host.docker.internal" is how
-# a container reaches back out to the host it's running on; the compose
-# file's extra_hosts entry on the prometheus service is what makes that
-# name resolve on plain Linux Docker as well as Docker Desktop.
+# Both binaries run on the host for local dev, not in a container (see
+# docker-compose.yml). A Dockerfile does exist at the repo root now (added
+# for deploy/k3s/ -- see that directory's README), but nothing about local
+# development uses it; this file still targets the host-run processes.
+# "host.docker.internal" is how a container reaches back out to the host
+# it's running on; the compose file's extra_hosts entry on the prometheus
+# service is what makes that name resolve on plain Linux Docker as well as
+# Docker Desktop.
 global:
   scrape_interval: 5s
 

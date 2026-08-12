@@ -3,10 +3,11 @@
 # Brings up local development infrastructure (Postgres, Prometheus,
 # Grafana) and applies migrations, so a fresh clone gets from "just cloned"
 # to "database ready" in one command. It does NOT start the indexer or the
-# API -- there is no Dockerfile in this project, and both binaries run on
-# the host by design (see docker-compose.yml's top comment). This script
-# tells you exactly what to run for those at the end, rather than implying
-# `docker compose up` does it, which it does not.
+# API -- for local dev both binaries run on the host by design (see
+# docker-compose.yml's top comment), not from the Dockerfile at the repo
+# root (that exists only for deploy/k3s/, see that directory's README).
+# This script tells you exactly what to run for those at the end, rather
+# than implying `docker compose up` does it, which it does not.
 #
 # Usage:
 #   ./scripts/run_local.sh
@@ -129,8 +130,8 @@ Infrastructure is up and the database is migrated:
                  dashboard is provisioned yet; that is Task 17's job)
 
 This script only started infrastructure. The Go binaries run on the host,
-not in a container -- there is no Dockerfile in this project. To actually
-run something:
+not in a container, for local dev -- the Dockerfile at the repo root exists
+only for deploy/k3s/. To actually run something:
 
   Run the test suite:
     export TEST_DATABASE_URL="${DATABASE_URL}"

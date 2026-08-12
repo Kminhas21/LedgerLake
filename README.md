@@ -602,10 +602,13 @@ seconds, runs `scripts/migrate.sh`, and prints the commands to start the
 binaries. If a `ledgerlake-postgres` container already exists it reuses it
 rather than letting compose create a rival under the same name.
 
-It does **not** start the application. There is no Dockerfile in this
-project — both binaries run on the host out of `go run`, which is how all
-development and testing has actually been done, and the script says so
-rather than letting `docker compose up` imply otherwise.
+It does **not** start the application. For local development both binaries
+run on the host out of `go run`, which is how all development and testing
+has actually been done, and the script says so rather than letting `docker
+compose up` imply otherwise. A `Dockerfile` does exist at the repo root
+now — added in Task 16, purely so `deploy/k3s/`'s manifests reference an
+image that can actually be built — but nothing about local development uses
+it; see `deploy/k3s/README.md`.
 
 ```bash
 set -a; source .env; set +a
@@ -824,8 +827,18 @@ section is honest.
    processes, but image pulls failed in this environment and neither has
    been seen running. The metric definitions and the `/metrics` endpoints
    are tested; the dashboards are not.
-9. **No k3s manifests and no Grafana dashboards exist.** They were scoped as
-   stretch work and were not started. There is no `deploy/` directory.
+9. **k3s manifests exist but have never been applied to a cluster; Grafana
+   dashboards still do not exist.** `deploy/k3s/` (Task 16) has a
+   Namespace, a migrations Job, and Deployments/Service for both binaries,
+   plus a `Dockerfile` at the repo root — there was none before — so the
+   manifests reference an image that can actually be built. `docker build`
+   was verified locally (both binaries compiled, the resulting image ran
+   and failed exactly as expected on missing config); see
+   `deploy/k3s/README.md`'s Verification section. There is no k3s cluster,
+   or any Kubernetes cluster, in the environment this was written in, so
+   nothing has been applied, no Job has run against a real database, and no
+   Deployment has ever reached Ready. Grafana dashboards were scoped
+   separately as Task 17 stretch work and were not started.
 10. **Single pool, single chain, no auth, no pagination beyond the row cap.**
     All deliberate scope choices for a project meant to demonstrate the
     ledger semantics rather than operate a service.

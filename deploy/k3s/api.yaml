@@ -1,0 +1,105 @@
+# cmd/api: read-only HTTP surface over the same Postgres cmd/indexer writes
+# to (see internal/api's package doc comment) -- events, time travel,
+# ad-hoc SQL, and the view rollout control plane. Unlike ingestor.yaml,
+# there is no single-writer constraint here: internal/api never opens a
+# write transaction against swap_events, blocks or commit_log (the only
+# thing it writes is view rollout state, via internal/control's
+# compare-and-swap -- see README.md's "Concurrency control"), so more than
+# one replica is safe. This manifest still ships replicas: 1, matching the
+# brief's "fine for free tier" framing and this project's actual scale (one
+# pool, no load-tested traffic) -- raise it whenever there's a reason to.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledgerlake-api
+  namespace: ledgerlake
+  labels:
+    app: ledgerlake-api
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ledgerlake-api
+  template:
+    metadata:
+      labels:
+        app: ledgerlake-api
+    spec:
+      containers:
+        - name: api
+          # Same image as ingestor.yaml -- see that file's comment and
+          # Dockerfile for why one image holds both binaries. Replace
+          # <user> before applying; see this Deployment's README entry.
+          image: ghcr.io/<user>/miniedge-blockchain:latest
+          command: ["/usr/local/bin/api"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # Required. cmd/api needs only DATABASE_URL (see
+            # cmd/api/main.go's package doc comment) -- it does not touch
+            # BASE_WS_URL/BASE_HTTP_URL, so this Deployment references only
+            # the one key of the shared Secret it actually uses.
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ledgerlake-db
+                  key: database-url
+            # Optional, matches cmd/api's own default (see .env.example).
+            - name: HTTP_ADDR
+              value: ":8080"
+          resources:
+            # Same caveat as ingestor.yaml: a starting point for a small
+            # free-tier node, not a measured figure.
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          # GET /health is a real liveness probe here, unlike ingestor.yaml
+          # -- internal/api/server.go's Health handler exists specifically
+          # as one ("liveness probe" is its own doc comment) and
+          # deliberately never touches the database, so a Postgres outage
+          # surfaces as the specific endpoint that needed the DB failing
+          # (a logged 500), not as this probe also failing and the API pod
+          # being killed and restarted for a problem restarting it cannot
+          # fix.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          # Same endpoint for readiness: cheap, already non-DB, and "the
+          # router is up and answering" is a reasonable proxy for "safe to
+          # send traffic to" given every real route these requests exist to
+          # gate returns its own 5xx on a DB problem rather than hanging.
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ledgerlake-api
+  namespace: ledgerlake
+spec:
+  selector:
+    app: ledgerlake-api
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+  # ClusterIP (the default): reachable from inside the cluster, and via
+  # `kubectl port-forward svc/ledgerlake-api 8080:8080 -n ledgerlake` from
+  # outside it. Exposing this beyond the cluster (Ingress, NodePort,
+  # LoadBalancer) is an operator decision this manifest does not make for
+  # you -- see README.md's Limitations: there is no auth on this API (by
+  # design, see internal/api's own doc comment on scope), so putting it on
+  # the public internet without a reverse proxy or auth layer in front is
+  # the operator's choice to make deliberately, not a default this file
+  # should hand out silently.

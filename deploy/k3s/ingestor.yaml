@@ -1,0 +1,120 @@
+# cmd/indexer: follows Base L2, writes swap_events/blocks/commit_log. No
+# HTTP server except its Prometheus /metrics listener on METRICS_ADDR (see
+# cmd/indexer/main.go's package doc comment and internal/metrics.Serve).
+#
+# replicas MUST stay 1. This is not a resource/cost decision, it is a
+# correctness constraint: cmd/indexer is this system's single writer by
+# design -- README.md's "Concurrency control" section is explicit that
+# there is no multi-writer conflict detection on the commit log because
+# there is exactly one writer to conflict. A second indexer replica would
+# not "add throughput" (there is nothing to parallelize -- one WebSocket
+# subscription, one chain) -- it would race the first one's reorg
+# detection and commit-log writes against the same rows, corrupting the
+# versioned dataset the whole project is built to keep trustworthy. If you
+# are reading this because you want to scale the indexer up: don't. Scale
+# cmd/api instead (see api.yaml), which is read-only and has no such
+# constraint.
+#
+# strategy: Recreate (not the apps/v1 default RollingUpdate) for the same
+# reason: a rolling update briefly runs the old and new pod together, which
+# for one replica means briefly running two. Recreate tears the old pod
+# down before the new one starts, so there is never a window with two
+# indexers live, at the cost of a short ingestion gap during every
+# rollout -- ingestion catches back up on restart (see README.md's "Crash
+# recovery" -- resuming from ResumePoint, not MAX(block_number), is exactly
+# what makes a restart safe).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ledgerlake-indexer
+  namespace: ledgerlake
+  labels:
+    app: ledgerlake-indexer
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: ledgerlake-indexer
+  template:
+    metadata:
+      labels:
+        app: ledgerlake-indexer
+    spec:
+      containers:
+        - name: indexer
+          # Built from the repo's Dockerfile; see that file's comment for
+          # why one image serves both this Deployment and api.yaml. No
+          # image has been built and pushed to this exact tag by this task
+          # -- `docker build` was verified locally (see
+          # .superpowers/sdd/2026-07-23-blockchain-ledgerlake/task-16-report.md),
+          # but publishing to a real ghcr.io/<user> path is an operator
+          # step; replace <user> before applying.
+          image: ghcr.io/<user>/miniedge-blockchain:latest
+          command: ["/usr/local/bin/indexer"]
+          ports:
+            - name: metrics
+              containerPort: 9100
+          env:
+            # Required, credentials -- from the Secret an operator creates
+            # per README.md's "Deploy order", never committed here.
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ledgerlake-db
+                  key: database-url
+            - name: BASE_WS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ledgerlake-db
+                  key: base-ws-url
+            - name: BASE_HTTP_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ledgerlake-db
+                  key: base-http-url
+            # Optional, matching cmd/indexer's own defaults (see
+            # .env.example) -- listed explicitly rather than omitted, so
+            # changing a tuning knob means editing one visible value here
+            # instead of learning what the binary defaults to.
+            - name: POOL_ADDRESS
+              value: "0xd0b53d9277642d899df5c87a3966a349a798f224"
+            - name: REORG_LOOKBACK
+              value: "64"
+            - name: METRICS_ADDR
+              value: ":9100"
+            - name: PROMOTION_INTERVAL
+              value: "1m"
+          resources:
+            # Starting point for Oracle-free-tier-class nodes (1 OCPU /
+            # 1GB, per the plan this task's brief targets), not a measured
+            # figure -- this binary has never run under a resource limit.
+            # Tune against real usage before relying on it.
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          # No liveness or readiness probe, deliberately.
+          #
+          # This binary's only HTTP surface is the bare /metrics listener
+          # above -- there is no /health route to probe (contrast
+          # cmd/api's, wired to GET /health below). Wiring a liveness probe
+          # to /metrics would look reasonable and would be wrong: per
+          # cmd/indexer/main.go's own comment, a METRICS_ADDR bind failure
+          # is deliberately non-fatal to ingestion -- "instrumentation
+          # never gains the power to stop the indexer." A liveness probe
+          # against /metrics would hand kubelet exactly that power back,
+          # restarting a perfectly healthy, still-ingesting indexer purely
+          # because its metrics listener failed to bind. A readiness probe
+          # is equally moot: this Deployment has no Service routing traffic
+          # to it (see this file's absence of a `kind: Service`), so there
+          # is nothing for readiness to gate.
+          #
+          # What actually protects this workload: the binary itself calls
+          # os.Exit(1) on every failure that should stop it (bad config,
+          # DATABASE_URL unreachable, a halted pipeline -- see
+          # cmd/indexer/main.go's run()), which Kubernetes already restarts
+          # on via the container's exit code, no probe required.
