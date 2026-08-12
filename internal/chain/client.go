@@ -69,6 +69,19 @@ type Log struct {
 type Client struct {
 	ws   *rpc.Client
 	http *ethclient.Client
+
+	// retry wraps every HTTP RPC call below in exponential backoff with
+	// jitter, retrying only 429/5xx responses (see retry.go). It is the
+	// fix for the 2026-08-12 production incident: without it, a rate-limited
+	// provider was retried immediately on every new head -- about every two
+	// seconds -- forever, which guarantees the limit never clears. It lives
+	// here rather than in the ingestor's loop so every caller of this
+	// client (backfill, the reorg detector's ancestor walk, the confidence
+	// promoter) is covered by one implementation instead of each needing
+	// its own retry logic layered on top. The zero value is safe -- see
+	// retrier.effective -- so a *Client built without New (as
+	// client_test.go's TestBlockByTag_RejectsUnknownTag does) still works.
+	retry retrier
 }
 
 // New connects to a Base node's WebSocket and HTTP RPC endpoints and
@@ -91,7 +104,7 @@ func New(ctx context.Context, wsURL, httpURL string) (*Client, error) {
 		return nil, fmt.Errorf("chain: dial http: %w", err)
 	}
 
-	return &Client{ws: ws, http: httpClient}, nil
+	return &Client{ws: ws, http: httpClient, retry: newRetrier()}, nil
 }
 
 // Close releases both underlying RPC connections. Safe to call once; not
@@ -107,7 +120,12 @@ func (c *Client) Close() {
 
 // LatestBlock returns the chain's current head block.
 func (c *Client) LatestBlock(ctx context.Context) (*Block, error) {
-	h, err := c.http.HeaderByNumber(ctx, nil) // nil block number means "latest" in ethclient
+	var h *types.Header
+	err := c.retry.do(ctx, func() error {
+		var err error
+		h, err = c.http.HeaderByNumber(ctx, nil) // nil block number means "latest" in ethclient
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("chain: latest header: %w", err)
 	}
@@ -116,7 +134,12 @@ func (c *Client) LatestBlock(ctx context.Context) (*Block, error) {
 
 // BlockByNumber returns the block header at height n.
 func (c *Client) BlockByNumber(ctx context.Context, n uint64) (*Block, error) {
-	h, err := c.http.HeaderByNumber(ctx, new(big.Int).SetUint64(n))
+	var h *types.Header
+	err := c.retry.do(ctx, func() error {
+		var err error
+		h, err = c.http.HeaderByNumber(ctx, new(big.Int).SetUint64(n))
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("chain: block %d: %w", n, err)
 	}
@@ -133,7 +156,12 @@ func (c *Client) BlockByNumber(ctx context.Context, n uint64) (*Block, error) {
 // we are asking about answers "not found" — a loud, honest failure —
 // rather than handing back whatever it currently has at that height.
 func (c *Client) BlockByHash(ctx context.Context, hash string) (*Block, error) {
-	h, err := c.http.HeaderByHash(ctx, common.HexToHash(hash))
+	var h *types.Header
+	err := c.retry.do(ctx, func() error {
+		var err error
+		h, err = c.http.HeaderByHash(ctx, common.HexToHash(hash))
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("chain: block %s: %w", hash, err)
 	}
@@ -158,7 +186,12 @@ func (c *Client) Logs(ctx context.Context, fromBlock, toBlock uint64, addr strin
 		Topics:    [][]common.Hash{{common.HexToHash(SwapEventTopic)}},
 	}
 
-	raw, err := c.http.FilterLogs(ctx, query)
+	var raw []types.Log
+	err := c.retry.do(ctx, func() error {
+		var err error
+		raw, err = c.http.FilterLogs(ctx, query)
+		return err
+	})
 	if err != nil {
 		return nil, fmt.Errorf("chain: getLogs %d-%d: %w", fromBlock, toBlock, err)
 	}
@@ -232,7 +265,12 @@ func (c *Client) BlockByTag(ctx context.Context, tag BlockTag) (*Block, error) {
 	if !ok {
 		return nil, fmt.Errorf("chain: block tag %q is not one of %q/%q", tag, SafeTag, FinalizedTag)
 	}
-	h, err := c.http.HeaderByNumber(ctx, big.NewInt(num))
+	var h *types.Header
+	err := c.retry.do(ctx, func() error {
+		var err error
+		h, err = c.http.HeaderByNumber(ctx, big.NewInt(num))
+		return err
+	})
 	if err != nil {
 		if errors.Is(err, ethereum.NotFound) {
 			return nil, fmt.Errorf("chain: tag %q: %w", tag, ErrTagUnsupported)
@@ -247,7 +285,12 @@ func (c *Client) BlockByTag(ctx context.Context, tag BlockTag) (*Block, error) {
 // Base, etc.), so this is the standard way to confirm an RPC endpoint is
 // actually the network the caller thinks it is.
 func (c *Client) ChainID(ctx context.Context) (uint64, error) {
-	id, err := c.http.ChainID(ctx)
+	var id *big.Int
+	err := c.retry.do(ctx, func() error {
+		var err error
+		id, err = c.http.ChainID(ctx)
+		return err
+	})
 	if err != nil {
 		return 0, fmt.Errorf("chain: chain id: %w", err)
 	}

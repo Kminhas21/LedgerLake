@@ -107,12 +107,19 @@ type Ingestor struct {
 	rewindTarget uint64
 	hasRewind    bool
 
-	// metrics is where IngestionLag is set as new heads arrive (see
-	// processBlock). Nil until a caller sets it with SetMetrics; every write
-	// through it is guarded by a nil check, so an Ingestor built without one
-	// (every existing NewIngestor call site, including every test in this
-	// package) behaves exactly as before.
+	// metrics is where IngestionLag and ConsecutiveFailures are set as new
+	// heads arrive (see processBlock). Nil until a caller sets it with
+	// SetMetrics; every write through it is guarded by a nil check, so an
+	// Ingestor built without one (every existing NewIngestor call site,
+	// including every test in this package) behaves exactly as before.
 	metrics *metrics.IndexerMetrics
+
+	// consecutiveFailures counts, at any moment, how many chain heads in a
+	// row processBlock has failed to fully ingest. It is what
+	// metrics.IndexerMetrics.ConsecutiveFailures reports -- see that
+	// field's doc comment for why it exists as a signal distinct from
+	// IngestionLag. Reset to zero the instant one head succeeds.
+	consecutiveFailures int
 }
 
 // NewIngestor builds an Ingestor that will read new blocks and pool
@@ -343,7 +350,44 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 // compare b.ParentHash against the previously dispatched hash and report a
 // depth-1 reorg on any mismatch; see ReorgEvent for why that was wrong and
 // what replaced it.
-func (i *Ingestor) processBlock(ctx context.Context, b *Block) error {
+//
+// # Progress within a backfill is never lost
+//
+// dispatchBlock advances i.lastBlock the instant each individual block
+// lands, not once at the end of this whole call. That is what makes a
+// backfill resumable rather than all-or-nothing: if the gap loop below
+// dispatches heights 100..140 successfully and then fails fetching 141, the
+// cursor is already sitting at 140 by the time the error returns, because
+// each of those 40 successful iterations updated the shared field on its
+// way through dispatchBlock. The next head calls this function again, sees
+// from == 140, and backfills starting at 141 -- it never re-fetches or
+// re-delivers 100..140. See
+// TestIngestor_BackfillProgressSurvivesAMidRunFailure for the case this
+// paragraph describes, driven through a real (fake-backed) Ingestor rather
+// than asserted about in the abstract.
+//
+// This is precisely what the 2026-08-12 production incident needed and
+// didn't have -- except the incident's actual gap (49719299..49860175, all
+// rate-limited) never got far enough to exercise it: every attempt failed
+// on the very FIRST block of the gap, before dispatchBlock ever ran once,
+// so there was no partial progress to lose in the first place. The
+// wedge was retry.go's missing backoff (every ~2s, forever, on the same
+// immovable block), not this loop discarding work it had already done. Both
+// are fixed now -- backoff so a transient failure eventually clears, and
+// this comment (plus its test) so a reviewer never has to re-derive that
+// the resumability half of the fix was already correct before this task.
+func (i *Ingestor) processBlock(ctx context.Context, b *Block) (err error) {
+	defer func() {
+		if err != nil {
+			i.consecutiveFailures++
+		} else {
+			i.consecutiveFailures = 0
+		}
+		if i.metrics != nil {
+			i.metrics.ConsecutiveFailures.Set(float64(i.consecutiveFailures))
+		}
+	}()
+
 	// Recorded before anything else in this call touches i.lastBlock: b is
 	// the most recently received chain head (see IngestionLag's doc comment
 	// in internal/metrics), and i.lastBlock here is the cursor's value
@@ -378,6 +422,23 @@ func (i *Ingestor) processBlock(ctx context.Context, b *Block) error {
 
 	if from != 0 && b.Number > from+1 {
 		for n := from + 1; n < b.Number; n++ {
+			// Checked once per height rather than relying solely on each
+			// RPC call to notice cancellation on its own. A retryable
+			// failure's backoff sleep (retry.go) already reacts to ctx
+			// promptly, but a large gap can also run many *successful*
+			// fetches in a row, and without this a SIGTERM arriving mid-run
+			// would not be noticed again until the current fetch happened
+			// to finish — fine for one RPC round trip, not fine for a
+			// gap wide enough to take minutes. Every height already
+			// dispatched before this fires stays dispatched: the cursor
+			// advance is per-block (see this function's doc comment), so
+			// stopping here loses no progress, only the remainder of the
+			// gap, which the next head backfills exactly as it would after
+			// any other partial failure.
+			if err := ctx.Err(); err != nil {
+				i.restoreRewind(hadRewind, consumedTarget)
+				return err
+			}
 			gapBlock, err := i.client.BlockByNumber(ctx, n)
 			if err != nil {
 				i.restoreRewind(hadRewind, consumedTarget)

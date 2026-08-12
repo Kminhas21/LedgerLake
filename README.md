@@ -552,6 +552,7 @@ ledgerlake_rows_orphaned_total                           counter
 ledgerlake_ingestion_lag_blocks                          gauge
 ledgerlake_confidence_safe_height                        gauge
 ledgerlake_confidence_finalized_height                   gauge
+ledgerlake_ingestor_consecutive_failures                 gauge
 ```
 
 `cmd/indexer` runs no HTTP server otherwise, so this listener is the only
@@ -563,6 +564,17 @@ confidence gauges are set at the end of every successful promotion pass
 (see [Confidence tier promotion](#confidence-tier-promotion)) — they report
 the node's own watermarks, not a row count, so they read `0` until the
 promoter has run at least once.
+
+`ledgerlake_ingestor_consecutive_failures` is `0` at steady state and
+climbs by one on every chain head `processBlock` fails to fully ingest,
+resetting to `0` the moment one succeeds — see [Limitations](#limitations)
+#1 for the incident that motivated it. It answers a different question
+than `ledgerlake_ingestion_lag_blocks`: lag climbs during any ordinary
+backfill, healthy or not, while this gauge only moves when heads keep
+failing outright, regardless of how wide the gap is. An alert on "greater
+than 0 for 5 minutes" is the check a permanently wedged indexer needs and
+lag alone cannot give — a wedge and a large but draining backlog both leave
+lag elevated, but only a wedge leaves this nonzero.
 
 `prometheus.yml` in the repo root scrapes both targets. The `:8080`
 exposition above was captured from a running process; the `:9100` names come
@@ -734,9 +746,36 @@ section is honest.
    | `commit_log` version chain | unbroken on production data: 1 (NULL parent, root) → 2 → 3 → 4 → 5 → 6 → 7 |
    | Price math (block 49694791) | `amount0=+93113684699098`, `amount1=-178317`, opposite signs as required; from-amounts and from-tick derivations both land near $1,915–1,919/WETH, confirming token ordering and ×10^12 scaling |
 
-   Nothing has run for 24 hours, and no `cmd/api` request has ever been
-   served from this data — see the note above the `curl` examples in
-   [HTTP API](#http-api).
+   No `cmd/api` request has ever been served from this data — see the note
+   above the `curl` examples in [HTTP API](#http-api).
+
+   **A longer run found a real defect, and it is fixed.** An unattended run
+   (an accident — a background `kill` never reached the process) stayed up
+   against live Base for four days. The first ~13.6 hours ingested cleanly:
+   ~24,000 blocks, 2,379 append commits, zero crashes, zero corruption, and
+   the confidence promoter advanced 3,424 `swap_events` all the way to
+   `finalized` — the strongest evidence this project has that the pipeline
+   holds up past a two-minute smoke test. It then wedged **permanently**: an
+   HTTP 429 from the provider's rate limit was retried on the next chain
+   head, about every two seconds, forever, because nothing backed off and
+   nothing escalated a stall that looked identical to a healthy node on
+   every metric that existed. The gap reached ~140,700 blocks before it was
+   killed to stop burning quota. Built in response, all covered by tests
+   against fakes and a real (non-Base) HTTP server — not re-run against live
+   Base, since a rate-limited key would burn quota without proving anything
+   a test cannot. `internal/chain.Client` now retries only HTTP 429/5xx with
+   exponential backoff and full jitter, honoring context cancellation so
+   shutdown stays prompt even mid-backoff; and
+   `ledgerlake_ingestor_consecutive_failures` (see
+   [Metrics](#metrics-two-processes-two-registries)) is a gauge that climbs
+   on repeated failed heads and resets to zero the instant one succeeds —
+   the signal `ledgerlake_ingestion_lag_blocks` alone could not give,
+   because a real backlog draining and a permanent wedge both look like an
+   elevated, non-zero lag. Backfill's own resumability — a failure partway
+   through a gap must not force re-fetching the blocks that already
+   succeeded — turned out to already be correct (the cursor advances
+   per-block, not once per call); this run is what motivated writing the
+   test that pins it down, not a code change to it.
 2. **No real Base reorg has ever been observed by this code.** The
    ~100-second live run above saw none either — Base reorgs are shallow and
    infrequent, and a run that short gives one little chance to occur. Reorg
@@ -797,6 +836,7 @@ the current shape.
 | `internal/store/swap_events.go` | The four commit-log operations; why a restore is not an append |
 | `internal/store/reorg_store.go` | Orphaning under a concurrent finalizer; why `ResumePoint` ≠ `MAX(block_number)` |
 | `internal/chain/reorg.go` | Two-pointer ancestor walk, fetch-by-hash, the four sentinels |
+| `internal/chain/retry.go` | Why only 429/5xx are retried, exponential backoff with full jitter, why it lives in the RPC client rather than the ingestor loop |
 | `internal/chain/pipeline.go` | One transaction per head; why a `ReorgEvent` is once-only |
 | `internal/store/promote.go` | Tier-boundary inclusivity; why the finalized `UPDATE` must run before the safe one |
 | `internal/chain/promote.go` | Watermarks over a confirmation count; fail loudly on an unsupported tag |

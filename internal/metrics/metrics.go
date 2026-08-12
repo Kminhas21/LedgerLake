@@ -157,6 +157,28 @@ type IndexerMetrics struct {
 	// reported a finalized block -- worth an alert on any chain that has
 	// been live a while.
 	ConfidenceFinalizedHeight prometheus.Gauge
+
+	// ConsecutiveFailures reports how many chain heads in a row the
+	// ingestor has failed to fully process, as of the most recently
+	// received head -- reset to zero the instant one succeeds.
+	//
+	// This is a different question from IngestionLag, and answering it was
+	// the missing signal in the 2026-08-12 production incident: a 429 from
+	// the RPC provider was retried on every new head, roughly every two
+	// seconds, for four days, and every one of those four days looked
+	// identical to a healthy node slowly draining a large, ordinary
+	// backlog -- IngestionLag was elevated and climbing, exactly what a
+	// real backfill produces while it works. Nothing distinguished "behind
+	// but making progress" from "behind and has not completed a single
+	// head in four days", because nothing counted attempts that failed
+	// outright. This does: it moves only when processBlock itself keeps
+	// returning an error, independent of how wide the gap is. A value that
+	// climbs instead of resetting to zero means the indexer has not landed
+	// a single head in that many tries -- an alert on "> 0 for 5 minutes"
+	// (any nonzero duration, since the healthy steady-state value is always
+	// exactly 0) is the check that would have caught this incident on day
+	// one instead of day four.
+	ConsecutiveFailures prometheus.Gauge
 }
 
 // NewIndexerMetrics builds an IndexerMetrics whose collectors are
@@ -186,6 +208,10 @@ func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 		ConfidenceFinalizedHeight: f.NewGauge(prometheus.GaugeOpts{
 			Name: "ledgerlake_confidence_finalized_height",
 			Help: "Highest block height named by the connected node's own \"finalized\" tag as of the last confidence promotion pass. Rows at or below this height are immutable.",
+		}),
+		ConsecutiveFailures: f.NewGauge(prometheus.GaugeOpts{
+			Name: "ledgerlake_ingestor_consecutive_failures",
+			Help: "Chain heads in a row the ingestor has failed to fully process, as of the most recently received head. 0 means the most recent head succeeded; a value that keeps climbing rather than resetting means the indexer is stalled, not merely behind.",
 		}),
 	}
 }

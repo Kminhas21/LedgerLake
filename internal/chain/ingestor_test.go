@@ -583,6 +583,122 @@ func TestIngestor_DispatchFailure_DoesNotAdvanceTheCursor(t *testing.T) {
 	assert.Equal(t, []uint64{6, 7, 8}, got, "the failed height must be retried, not skipped")
 }
 
+// failOnceAtBlockSink wraps a fakeSink to fail OnBlock exactly once, the
+// first time it is called for a specific block number, and succeed on
+// every other call (including a later retry of that same block). It models
+// a transient failure partway through a large backfill -- exactly the
+// production incident's shape, minus the "forever" part backoff now fixes.
+type failOnceAtBlockSink struct {
+	*fakeSink
+	failAt uint64
+	failed bool
+}
+
+func (s *failOnceAtBlockSink) OnBlock(ctx context.Context, b *Block, logs []Log) error {
+	if !s.failed && b.Number == s.failAt {
+		s.failed = true
+		return errors.New("connection reset by peer")
+	}
+	return s.fakeSink.OnBlock(ctx, b, logs)
+}
+
+// TestIngestor_BackfillProgressSurvivesAMidRunFailure is the direct
+// regression test for the second cause of the 2026-08-12 production
+// incident ("backfill restarts from scratch on every head"): it drives a
+// real Ingestor through a backfill that fails partway, then proves the
+// *next* attempt resumes exactly where the failure happened instead of
+// re-fetching or re-delivering the blocks that already succeeded.
+//
+// This exercises the real component (Ingestor.processBlock, via the same
+// fakeRPCClient/fakeSink doubles every other test in this file uses), not
+// a unit test of some extracted helper -- deleting the per-block cursor
+// advance inside dispatchBlock (i.lastBlock = b.Number, called once per
+// successful height even mid-backfill) is exactly what this test exists to
+// catch, and it would: the second processBlock call below would then
+// re-deliver 1..14 to the sink instead of resuming at 15.
+func TestIngestor_BackfillProgressSurvivesAMidRunFailure(t *testing.T) {
+	client := newFakeRPCClient()
+	base := &fakeSink{}
+	sink := &failOnceAtBlockSink{fakeSink: base, failAt: 15}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+
+	for n := uint64(1); n <= 20; n++ {
+		client.addBlock(&Block{Number: n, Hash: fmt.Sprintf("0xb%d", n), ParentHash: fmt.Sprintf("0xb%d", n-1)})
+	}
+
+	// Block 1 establishes the cursor with an ordinary, gap-free dispatch
+	// (from == 0 is the documented cold-start case: the very first block
+	// never triggers a backfill, see processBlock's doc comment). This is
+	// what makes the head below a genuine 19-block gap rather than another
+	// cold start.
+	require.NoError(t, ing.processBlock(context.Background(), &Block{Number: 1, Hash: "0xb1", ParentHash: "0xb0"}))
+
+	// Head 21 arrives next: the 2..20 gap is backfilled inside this one
+	// call, and it fails at block 15.
+	head := &Block{Number: 21, Hash: "0xb21", ParentHash: "0xb20"}
+	err := ing.processBlock(context.Background(), head)
+	require.Error(t, err)
+
+	blocks, _, _ := base.snapshot()
+	var got []uint64
+	for _, b := range blocks {
+		got = append(got, b.Number)
+	}
+	require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, got,
+		"block 1 plus 2..14 must have already reached the sink before the failure at 15")
+
+	// The node/network recovers (failOnceAtBlockSink only fails once). The
+	// next head must resume the gap starting at 15, not restart from 2 --
+	// re-delivering 2..14 here would reproduce the exact defect this test
+	// exists to prevent.
+	err = ing.processBlock(context.Background(), head)
+	require.NoError(t, err)
+
+	blocks, _, _ = base.snapshot()
+	got = nil
+	for _, b := range blocks {
+		got = append(got, b.Number)
+	}
+	want := []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21}
+	assert.Equal(t, want, got,
+		"resume must start at 15 and never repeat 2..14 -- a restart-from-scratch backfill would deliver 2..14 twice")
+}
+
+// TestIngestor_ConsecutiveFailures_TracksStallAndRecovery drives processBlock
+// directly (the same pattern TestIngestor_ProcessBlock_SetsIngestionLagGauge
+// uses for IngestionLag) to prove the stall metric actually moves: it
+// climbs on each repeated failure and drops back to zero the instant a head
+// succeeds, rather than sitting at a value that never changes regardless of
+// whether the indexer is making progress.
+func TestIngestor_ConsecutiveFailures_TracksStallAndRecovery(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &fakeSink{}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+	reg := prometheus.NewRegistry()
+	m := metrics.NewIndexerMetrics(reg)
+	ing.SetMetrics(m)
+
+	head := &Block{Number: 1, Hash: "0xb1", ParentHash: "0xgenesis"}
+
+	assert.Equal(t, float64(0), testutil.ToFloat64(m.ConsecutiveFailures), "a fresh ingestor must start at the healthy baseline")
+
+	sink.onBlockErr = errors.New("429 too many requests")
+	require.Error(t, ing.processBlock(context.Background(), head))
+	assert.Equal(t, float64(1), testutil.ToFloat64(m.ConsecutiveFailures))
+
+	require.Error(t, ing.processBlock(context.Background(), head))
+	assert.Equal(t, float64(2), testutil.ToFloat64(m.ConsecutiveFailures),
+		"must keep climbing across repeated failures -- this is the exact shape of the 2026-08-12 incident, four days of the same head failing")
+
+	require.Error(t, ing.processBlock(context.Background(), head))
+	assert.Equal(t, float64(3), testutil.ToFloat64(m.ConsecutiveFailures))
+
+	sink.onBlockErr = nil
+	require.NoError(t, ing.processBlock(context.Background(), head))
+	assert.Equal(t, float64(0), testutil.ToFloat64(m.ConsecutiveFailures),
+		"must reset to zero the instant a head succeeds, not merely stop climbing")
+}
+
 // TestIngestionLag_ComputesBlocksBehindHead drives the pure helper directly
 // across its documented special cases: a cold start (last == 0) must read
 // as no lag rather than a spurious spike to whatever height the chain is
