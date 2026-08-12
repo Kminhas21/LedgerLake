@@ -9,8 +9,9 @@
 //	GET  /events                       the most recent canonical swap events
 //	GET  /events/{as_of_block}         swap events as of a block height (see store.TableAsOfBlock)
 //	GET  /tables/{name}                row count + latest commit for one tracked table
-//	GET  /reorgs                       commit_log rows a reorg produced (rollback/restore)
+//	GET  /reorgs                       commit_log rows with operation rollback|restore
 //	GET  /views                        every registered materialized view version
+//	POST /views                        register a new version of a view definition
 //	GET  /views/{name}/output          computed windows for one (name, version); ?version= required
 //	POST /views/{name}/promote         advance a view version's rollout percentage
 //	POST /views/{name}/rollback        retire a view version, with a required reason
@@ -18,11 +19,16 @@
 //
 // # Every route either reads, or drives the control plane — nothing else
 //
-// The GET routes read from Postgres and nothing more. The two POST
-// /views/... routes do not write to materialized_views directly: they call
-// internal/control, which is the only code in this project that decides
-// whether a requested rollout transition is legal (see that package's doc
-// comment for the state graph it enforces). /query is read-only by
+// The GET routes read from Postgres and nothing more. POST /views is the
+// control plane's entry point: it calls views.Register, which mints a new
+// version of a definition at 'canary'/10% and is the only way a row reaches
+// materialized_views. The two POST /views/{name}/... routes do not write to
+// materialized_views directly: they call internal/control, which is the only
+// code in this project that decides whether a requested rollout transition
+// is legal (see that package's doc comment for the state graph it
+// enforces) — registration has no transition to judge, which is why it is
+// the one control-plane route that goes straight to internal/views. /query
+// is read-only by
 // construction — internal/query's grammar has no INSERT, UPDATE or DELETE
 // production, so there is nothing for it to mutate even given adversarial
 // input. Nothing in this package ever opens a write transaction against
@@ -43,7 +49,11 @@
 // # Error shape
 //
 // Every non-2xx response is a JSON body `{"error": "<message>"}` with a
-// matching status code — never plain text, and never an HTML error page.
+// matching status code — never plain text, never an HTML error page, and
+// never an empty body. That last case is the one an off-the-shelf recovery
+// middleware would have left as an exception, which is why this package
+// carries its own (see jsonRecoverer): an unrecovered panic answers with
+// the same shape as every other 5xx.
 // A 4xx message is always safe to show a caller: it is either this
 // package's own input validation, or a message internal/query or
 // internal/control specifically wrote to be shown to whoever asked (see
@@ -63,6 +73,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -110,8 +121,6 @@ func NewServer(db *sql.DB, logger *slog.Logger) *Server {
 	}
 
 	r := chi.NewRouter()
-	r.Use(middleware.Logger)
-	r.Use(middleware.Recoverer)
 
 	s := &Server{
 		DB:      db,
@@ -120,6 +129,13 @@ func NewServer(db *sql.DB, logger *slog.Logger) *Server {
 		logger:  logger,
 		Metrics: DefaultMetrics,
 	}
+
+	r.Use(middleware.Logger)
+	// s.jsonRecoverer, not chi's middleware.Recoverer — see its doc comment.
+	// It is registered against s rather than as a bare function because it
+	// answers with this package's own error shape, which means it needs the
+	// same logger and writeError every handler uses.
+	r.Use(s.jsonRecoverer)
 
 	r.Get("/health", s.Health)
 	// Served from DefaultMetricsRegistry directly, not from s.Metrics: the
@@ -135,6 +151,7 @@ func NewServer(db *sql.DB, logger *slog.Logger) *Server {
 	r.Get("/tables/{name}", s.GetTable)
 	r.Get("/reorgs", s.ListReorgs)
 	r.Get("/views", s.ListViews)
+	r.Post("/views", s.RegisterView)
 	r.Get("/views/{name}/output", s.ListViewOutput)
 	r.Post("/views/{name}/promote", s.PromoteView)
 	r.Post("/views/{name}/rollback", s.RollbackView)
@@ -150,6 +167,66 @@ func NewServer(db *sql.DB, logger *slog.Logger) *Server {
 // and a readiness probe indistinguishable.
 func (s *Server) Health(w http.ResponseWriter, _ *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+// jsonRecoverer turns an unrecovered panic in any handler into this
+// package's one error shape — a 500 carrying `{"error": "internal server
+// error"}` — instead of the bare, bodiless 500 chi's middleware.Recoverer
+// answers with.
+//
+// # Why not chi's Recoverer
+//
+// This package's contract (see the package doc comment's "Error shape") is
+// that *every* non-2xx response is a JSON error object. middleware.Recoverer
+// is the one thing in the stack that could break that promise: it logs the
+// panic and calls w.WriteHeader(500) with no body at all, so a client that
+// only knows how to parse `{"error": ...}` gets an empty document from the
+// one response it is least equipped to handle. Wrapping it would not help —
+// it has already written the status line by the time it returns — so the
+// recovery is done here instead, which is a dozen lines and makes the
+// documented claim true with no exception clause attached to it.
+//
+// # What it deliberately does not do
+//
+//   - It does not put the panic value in the body. A panic string routinely
+//     carries internals (a driver error, a SQL fragment, a connection
+//     string), which is exactly what writeError refuses to leak for every
+//     other 5xx. The full value and stack go to the log, where they belong.
+//   - It does not write anything once the handler has already started the
+//     response. Appending an error object to a body that is partly on the
+//     wire produces invalid JSON under a 200 status — strictly worse than a
+//     truncated body — and the status line cannot be taken back. This is the
+//     same reasoning rowsToMaps follows by materializing before it writes.
+//   - It does not swallow http.ErrAbortHandler. net/http documents that
+//     sentinel as a handler deliberately aborting the connection, and the
+//     server suppresses its stack trace; converting it into a 500 body would
+//     turn an intentional abort into a fabricated response.
+func (s *Server) jsonRecoverer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+		defer func() {
+			rvr := recover()
+			if rvr == nil {
+				return
+			}
+			if rvr == http.ErrAbortHandler {
+				panic(rvr)
+			}
+			s.logger.Error("api: recovered panic",
+				"err", fmt.Sprintf("%v", rvr),
+				"method", r.Method, "path", r.URL.Path,
+				"stack", string(debug.Stack()))
+			// Status() is 0 until something writes a status line, which is
+			// chi's WrapResponseWriter's way of answering "has this response
+			// already started". Anything non-zero means the handler got far
+			// enough to commit to a status before it panicked.
+			if ww.Status() != 0 {
+				return
+			}
+			s.writeError(ww, http.StatusInternalServerError, "", fmt.Errorf("panic: %v", rvr))
+		}()
+		next.ServeHTTP(ww, r)
+	})
 }
 
 // SetMetrics overrides the APIMetrics instance PromoteView/RollbackView

@@ -35,6 +35,136 @@ func TestListViews_ReturnsFullRolloutHistory(t *testing.T) {
 	assert.Equal(t, "live", rows[1]["status"])
 }
 
+// --- register --------------------------------------------------------------
+
+// TestRegisterView_MintsVersionOneAtCanary is the entry point to the whole
+// control plane: without it nothing in either binary could put a row in
+// materialized_views, so /views/{name}/promote and .../rollback had no
+// reachable starting state and the README's control-plane walkthrough was
+// not reproducible by anyone following it.
+func TestRegisterView_MintsVersionOneAtCanary(t *testing.T) {
+	s := openTestServer(t)
+
+	rec := doRequest(s, http.MethodPost, "/views",
+		jsonBody(t, map[string]interface{}{
+			"view_name": "ohlc_1m",
+			"kind":      "ohlc",
+			"params":    map[string]interface{}{"bucket": "1m"},
+		}))
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+	var got map[string]interface{}
+	decodeBody(t, rec, &got)
+	assert.Equal(t, "ohlc_1m", got["view_name"])
+	assert.EqualValues(t, 1, got["version"])
+	assert.Equal(t, "canary", got["status"])
+	assert.EqualValues(t, 10, got["rollout_pct"])
+
+	var status string
+	var pct int
+	require.NoError(t, s.DB.QueryRowContext(context.Background(),
+		`SELECT status, rollout_pct FROM materialized_views WHERE view_name = 'ohlc_1m' AND version = 1`).
+		Scan(&status, &pct))
+	assert.Equal(t, "canary", status)
+	assert.Equal(t, 10, pct)
+}
+
+// TestRegisterView_SecondRegistrationMintsANewVersion proves re-registering
+// a view name does not overwrite the version already rolled out — the whole
+// point of the registry is that every definition ever tried keeps its own
+// row (see internal/views' Register doc comment), which is also the
+// documented recovery path from a rolled_back version.
+func TestRegisterView_SecondRegistrationMintsANewVersion(t *testing.T) {
+	s := openTestServer(t)
+	body := map[string]interface{}{"view_name": "price", "kind": "price"}
+
+	first := doRequest(s, http.MethodPost, "/views", jsonBody(t, body))
+	require.Equal(t, http.StatusCreated, first.Code, first.Body.String())
+	second := doRequest(s, http.MethodPost, "/views", jsonBody(t, body))
+	require.Equal(t, http.StatusCreated, second.Code, second.Body.String())
+
+	var got map[string]interface{}
+	decodeBody(t, second, &got)
+	assert.EqualValues(t, 2, got["version"])
+
+	var n int
+	require.NoError(t, s.DB.QueryRowContext(context.Background(),
+		`SELECT count(*) FROM materialized_views WHERE view_name = 'price'`).Scan(&n))
+	assert.Equal(t, 2, n)
+}
+
+// TestRegisterView_RegisterThenPromoteThenRollback walks the exact sequence
+// the README documents, start to finish, through HTTP only — the property
+// that was missing before this endpoint existed.
+func TestRegisterView_RegisterThenPromoteThenRollback(t *testing.T) {
+	s := openTestServer(t)
+
+	created := doRequest(s, http.MethodPost, "/views",
+		jsonBody(t, map[string]interface{}{"view_name": "ohlc_1m", "kind": "ohlc"}))
+	require.Equal(t, http.StatusCreated, created.Code, created.Body.String())
+
+	promoted := doRequest(s, http.MethodPost, "/views/ohlc_1m/promote",
+		jsonBody(t, promoteRequest{Version: 1, RolloutPct: 50}))
+	require.Equal(t, http.StatusOK, promoted.Code, promoted.Body.String())
+
+	rolledBack := doRequest(s, http.MethodPost, "/views/ohlc_1m/rollback",
+		jsonBody(t, rollbackRequest{Version: 1, Reason: "p99 regression on the 1m bucket"}))
+	require.Equal(t, http.StatusOK, rolledBack.Code, rolledBack.Body.String())
+
+	// And rolled_back is terminal, which only means anything once the row
+	// it applies to could actually be created through this API.
+	revived := doRequest(s, http.MethodPost, "/views/ohlc_1m/promote",
+		jsonBody(t, promoteRequest{Version: 1, RolloutPct: 100}))
+	assert.Equal(t, http.StatusConflict, revived.Code)
+}
+
+// TestRegisterView_RejectsBadInput covers every 400 this handler owns. A
+// kind nothing in internal/views can compute is refused here rather than
+// stored: materialized_views is a registry of definitions this system can
+// actually evaluate, and a row naming a kind no code implements is a
+// registration that looks successful and can never produce output.
+func TestRegisterView_RejectsBadInput(t *testing.T) {
+	s := openTestServer(t)
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"empty view_name", `{"view_name":"","kind":"price"}`, "view_name"},
+		{"missing view_name", `{"kind":"price"}`, "view_name"},
+		{"unknown kind", `{"view_name":"x","kind":"teleport"}`, "kind"},
+		{"missing kind", `{"view_name":"x"}`, "kind"},
+		{"malformed JSON", `{"view_name":`, "malformed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := doRequest(s, http.MethodPost, "/views", strings.NewReader(tc.body))
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+
+			var body errorBody
+			decodeBody(t, rec, &body)
+			assert.Contains(t, body.Error, tc.want)
+
+			var n int
+			require.NoError(t, s.DB.QueryRowContext(context.Background(),
+				`SELECT count(*) FROM materialized_views`).Scan(&n))
+			assert.Zero(t, n, "a refused registration must not write a row")
+		})
+	}
+}
+
+// TestRegisterView_OversizedBodyReturns413 pins that this endpoint gets the
+// same unauthenticated-server body cap every other POST here does.
+func TestRegisterView_OversizedBodyReturns413(t *testing.T) {
+	s := openTestServer(t)
+	huge := `{"view_name":"x","kind":"price","params":{"pad":"` +
+		strings.Repeat("a", maxControlBodyBytes) + `"}}`
+
+	rec := doRequest(s, http.MethodPost, "/views", strings.NewReader(huge))
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+}
+
 // --- promote ---------------------------------------------------------------
 
 // TestPromoteView_LegalTransitionSucceeds is the happy path: a fresh

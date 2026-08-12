@@ -148,16 +148,6 @@ func definitionRow(t *testing.T, db *sql.DB, viewName string, version int) (hash
 	return hash, def
 }
 
-// statusAndPct reads back one registered view version's status and
-// rollout_pct.
-func statusAndPct(t *testing.T, db *sql.DB, viewName string, version int) (status string, pct int) {
-	t.Helper()
-	require.NoError(t, db.QueryRowContext(context.Background(),
-		"SELECT status, rollout_pct FROM materialized_views WHERE view_name = $1 AND version = $2",
-		viewName, version).Scan(&status, &pct))
-	return status, pct
-}
-
 // TestRegister_AssignsSequentialVersionsPerViewName proves the version
 // numbering: the same view_name gets 1, then 2; a different view_name
 // starts over at 1.
@@ -235,133 +225,47 @@ func TestDefinitionHash_StableAcrossCallsAndDiffersForDifferentDefinitions(t *te
 		"fields containing the old '|' separator must not collide")
 }
 
-// TestPromote_NonexistentViewOrVersionErrors proves Promote refuses a
-// no-op UPDATE instead of returning nil for a target that was never
-// registered.
-func TestPromote_NonexistentViewOrVersionErrors(t *testing.T) {
-	db := openTestViews(t)
-
-	err := withTxErr(db, func(tx *sql.Tx) error {
-		return Promote(context.Background(), tx, "no_such_view", 1, 50)
-	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no_such_view")
-	assert.Contains(t, err.Error(), "1")
-
-	// A registered view, but the wrong version.
-	var version int
-	withTx(t, db, func(tx *sql.Tx) error {
-		var err error
-		version, err = Register(context.Background(), tx, Definition{ViewName: "price", Kind: "price"})
-		return err
-	})
-	err = withTxErr(db, func(tx *sql.Tx) error {
-		return Promote(context.Background(), tx, "price", version+1, 50)
-	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "price")
-}
-
-// TestPromote_RejectsPercentageOutsideZeroToOneHundred pins the explicit
-// range check the brief was missing entirely.
-func TestPromote_RejectsPercentageOutsideZeroToOneHundred(t *testing.T) {
-	db := openTestViews(t)
-	var version int
-	withTx(t, db, func(tx *sql.Tx) error {
-		var err error
-		version, err = Register(context.Background(), tx, Definition{ViewName: "price", Kind: "price"})
-		return err
-	})
-
-	for _, pct := range []int{-1, 101, 1000} {
-		err := withTxErr(db, func(tx *sql.Tx) error {
-			return Promote(context.Background(), tx, "price", version, pct)
-		})
-		require.Errorf(t, err, "pct=%d must be rejected", pct)
-		assert.Contains(t, err.Error(), "range")
-	}
-}
-
-// TestPromote_StatusBands drives every documented band, including the
-// boundary the brief called out: promoting to exactly initialRolloutPct
-// (10) must leave the view at 'canary', because that is the percentage
-// Register already set it to and restating it is not a promotion.
-func TestPromote_StatusBands(t *testing.T) {
-	db := openTestViews(t)
-
+// TestStatusForPct_Bands drives every documented rollout band, including
+// the boundary that reads as an off-by-one and is not: exactly
+// InitialRolloutPct (10) is still 'canary', because that is the percentage
+// Register already starts a version at and restating it is not a promotion.
+//
+// This is a pure function test with no database: internal/control derives
+// the target status of every promotion from StatusForPct, and CASStatus
+// writes whatever it is handed, so these boundaries are the single place
+// the band definitions actually live.
+func TestStatusForPct_Bands(t *testing.T) {
 	cases := []struct {
-		pct        int
-		wantStatus string
+		pct  int
+		want Status
 	}{
-		{0, "canary"},
-		{5, "canary"},
-		{10, "canary"}, // == initialRolloutPct: still canary, not a promotion
-		{11, "promoting"},
-		{50, "promoting"},
-		{99, "promoting"},
-		{100, "live"},
+		{0, StatusCanary},
+		{5, StatusCanary},
+		{InitialRolloutPct, StatusCanary}, // == 10: still canary, not a promotion
+		{11, StatusPromoting},
+		{50, StatusPromoting},
+		{99, StatusPromoting},
+		{100, StatusLive},
 	}
-
 	for _, tc := range cases {
-		var version int
-		withTx(t, db, func(tx *sql.Tx) error {
-			var err error
-			version, err = Register(context.Background(), tx, Definition{ViewName: "price", Kind: "price"})
-			return err
-		})
-		withTx(t, db, func(tx *sql.Tx) error {
-			return Promote(context.Background(), tx, "price", version, tc.pct)
-		})
-
-		gotStatus, gotPct := statusAndPct(t, db, "price", version)
-		assert.Equalf(t, tc.wantStatus, gotStatus, "pct=%d", tc.pct)
-		assert.Equal(t, tc.pct, gotPct)
+		assert.Equalf(t, tc.want, StatusForPct(tc.pct), "pct=%d", tc.pct)
 	}
 }
 
-// TestRollback_RecordsReason is the direct test for the defect where
-// Rollback took a reason parameter and discarded it. It would fail against
-// the brief's implementation (rollback_reason would read back NULL/"")
-// even though the brief's Rollback returned no error.
-func TestRollback_RecordsReason(t *testing.T) {
-	db := openTestViews(t)
-	var version int
-	withTx(t, db, func(tx *sql.Tx) error {
-		var err error
-		version, err = Register(context.Background(), tx, Definition{ViewName: "price", Kind: "price"})
-		return err
-	})
-
-	const reason = "price computation returned negative values in production"
-	withTx(t, db, func(tx *sql.Tx) error {
-		return Rollback(context.Background(), tx, "price", version, reason)
-	})
-
-	status, _ := statusAndPct(t, db, "price", version)
-	assert.Equal(t, "rolled_back", status)
-
-	var gotReason sql.NullString
-	require.NoError(t, db.QueryRowContext(context.Background(),
-		"SELECT rollback_reason FROM materialized_views WHERE view_name = $1 AND version = $2",
-		"price", version).Scan(&gotReason))
-	require.True(t, gotReason.Valid, "rollback_reason must be recorded, not left NULL")
-	assert.Equal(t, reason, gotReason.String)
-}
-
-// TestRollback_NonexistentViewOrVersionErrors mirrors the Promote case.
-func TestRollback_NonexistentViewOrVersionErrors(t *testing.T) {
-	db := openTestViews(t)
-	err := withTxErr(db, func(tx *sql.Tx) error {
-		return Rollback(context.Background(), tx, "no_such_view", 1, "because")
-	})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "no_such_view")
+// TestKindNames_IsSortedAndCoversKnownKinds pins the stable ordering
+// internal/api's RegisterView relies on for its 400 message: the same bad
+// request must always produce byte-identical text, or the response is
+// untestable and reads as a bug to whoever hits it.
+func TestKindNames_IsSortedAndCoversKnownKinds(t *testing.T) {
+	names := KindNames()
+	assert.Equal(t, []string{"ohlc", "price", "rolling_volume"}, names)
+	assert.Len(t, names, len(KnownKinds))
 }
 
 // withTxErr runs fn inside a transaction and returns fn's error without
-// failing the test, for tests that assert Register/Promote/Rollback
-// themselves return an error. It rolls back regardless, since none of
-// those callers should have anything to commit when they return an error.
+// failing the test, for tests that assert a writer itself returns an error.
+// It rolls back regardless, since no caller should have anything to commit
+// when it returns an error.
 func withTxErr(db *sql.DB, fn func(tx *sql.Tx) error) error {
 	tx, err := db.BeginTx(context.Background(), nil)
 	if err != nil {

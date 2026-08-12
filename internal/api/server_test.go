@@ -2,7 +2,10 @@ package api
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -63,6 +66,73 @@ func TestWrongMethod_Returns405(t *testing.T) {
 	s := NewServer(nil, nil)
 	rec := doRequest(s, http.MethodPost, "/events", nil)
 	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+}
+
+// TestRecoverer_PanicProducesTheOneErrorShape is the direct test for the
+// exception this package's "every non-2xx is {"error": "..."}" claim used
+// to carry silently. chi's middleware.Recoverer answers an unrecovered
+// panic with a bare 500 and an empty body, which is the one response shape
+// a client could receive that is neither JSON nor documented. jsonRecoverer
+// replaces it, so the claim is now true without an exception clause.
+func TestRecoverer_PanicProducesTheOneErrorShape(t *testing.T) {
+	s := &Server{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	h := s.jsonRecoverer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic("a handler bug that reached the top of the stack")
+	}))
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/boom", nil))
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
+
+	var body errorBody
+	decodeBody(t, rec, &body)
+	// The panic value must never reach the client, for the same reason
+	// writeError discards every 5xx message: a panic string routinely
+	// carries internals (a DSN, a SQL fragment, a nil-map address).
+	assert.Equal(t, genericServerError, body.Error)
+	assert.NotContains(t, rec.Body.String(), "handler bug")
+}
+
+// TestRecoverer_PanicAfterAPartialWriteDoesNotCorruptTheResponse covers the
+// other half: once a handler has already written a status line and some
+// bytes, there is no way to turn the response into a clean 500 any more.
+// Appending an error object to a body that is already partly on the wire
+// would produce invalid JSON under a success status, which is strictly
+// worse than a truncated body. The panic is still logged.
+func TestRecoverer_PanicAfterAPartialWriteDoesNotCorruptTheResponse(t *testing.T) {
+	s := &Server{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	h := s.jsonRecoverer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`[{"id":1}`))
+		panic("boom after the header went out")
+	}))
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/boom", nil))
+
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, `[{"id":1}`, rec.Body.String(), "nothing may be appended after the response started")
+}
+
+// TestRecoverer_AbortHandlerIsNotSwallowed keeps http.ErrAbortHandler
+// behaving the way net/http documents it: a handler panicking with that
+// sentinel is deliberately aborting the connection, and the server's own
+// recovery is supposed to see it (and suppress the stack trace), so this
+// middleware must re-panic rather than convert it into a 500 body.
+func TestRecoverer_AbortHandlerIsNotSwallowed(t *testing.T) {
+	s := &Server{logger: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	h := s.jsonRecoverer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+
+	assert.PanicsWithValue(t, http.ErrAbortHandler, func() {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/abort", nil))
+	})
 }
 
 // TestServe_CleanShutdownReturnsNil is the direct test for defect 6: a

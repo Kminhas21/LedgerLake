@@ -2,10 +2,12 @@ package api
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -47,6 +49,114 @@ func (s *Server) ListViews(w http.ResponseWriter, r *http.Request) {
 	}
 	defer rows.Close()
 	s.writeRows(w, rows)
+}
+
+// registerRequest is POST /views' body. It mirrors views.Definition field
+// for field rather than reusing that type directly, so the wire format this
+// endpoint accepts is pinned here and cannot drift silently if Definition
+// grows an internal field that has no business being caller-supplied.
+type registerRequest struct {
+	ViewName string          `json:"view_name"`
+	Kind     string          `json:"kind"`
+	Params   json.RawMessage `json:"params"`
+}
+
+// RegisterView registers a new version of a view definition, starting at
+// 'canary' and views' initial rollout percentage, and returns 201 with the
+// version number it was assigned.
+//
+// # Why this route exists at all
+//
+// It is the control plane's entry point. materialized_views is keyed
+// (view_name, version), and every other route in this file — /views,
+// .../output, .../promote, .../rollback — can only act on a row that
+// already exists. Without this handler, views.Register had no caller in
+// either binary, so nothing a person could run was capable of putting a
+// row in that table: the promote/rollback endpoints were reachable code
+// with an unreachable precondition, and the walkthrough in the project
+// README started from a state no reader could get to.
+//
+// # Why this one calls internal/views directly
+//
+// PromoteView's doc comment explains at length why this package must never
+// call internal/views for a rollout change: internal/control owns whether a
+// transition is *legal*, and going around it would let a rolled-back
+// version be revived. Registration has no such concern — there is no prior
+// state to transition from. A new version always starts at 'canary', which
+// internal/control's own transition table names as the only legal entry
+// point, and internal/control has no Register of its own to route through.
+// So this is the one control-plane route that goes straight to
+// internal/views, and it does so because there is nothing for control to
+// decide, not because the boundary is being skipped for convenience.
+//
+// # Validation
+//
+// view_name and kind are both required, and kind must name something
+// internal/views can actually compute (views.KnownKinds). A definition
+// naming a kind no code implements would register successfully, appear in
+// GET /views, be promotable all the way to 'live', and never produce a
+// single row of output — a registration that looks healthy while measuring
+// nothing. Refusing it here, before a transaction is opened, is the same
+// ruling internal/query makes about an unrecognised column name: a loud
+// error beats a confident wrong answer.
+func (s *Server) RegisterView(w http.ResponseWriter, r *http.Request) {
+	var req registerRequest
+	if !s.decodeJSONBody(w, r, maxControlBodyBytes, &req) {
+		return
+	}
+	if req.ViewName == "" {
+		s.writeError(w, http.StatusBadRequest, "view_name is required", nil)
+		return
+	}
+	if !views.KnownKinds[req.Kind] {
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf(
+			"kind %q is not one of the view kinds this system can compute: %s",
+			req.Kind, strings.Join(views.KindNames(), ", ")), nil)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), controlRequestTimeout)
+	defer cancel()
+
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "", err)
+		return
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed below
+
+	version, err := views.Register(ctx, tx, views.Definition{
+		ViewName: req.ViewName,
+		Kind:     req.Kind,
+		Params:   req.Params,
+	})
+	if err != nil {
+		// views.Register's own doc comment records the one race it can lose
+		// — two concurrent registrations of the same view_name both reading
+		// the same MAX(version) — and states that the primary key turns that
+		// into a loud unique violation for whichever commits second. There
+		// is no sentinel to classify it by, and it is a genuine failure the
+		// caller can simply retry, so it takes the same generic 500 as any
+		// other database error, logged server-side.
+		s.writeError(w, http.StatusInternalServerError, "", err)
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		s.writeError(w, http.StatusInternalServerError, "", err)
+		return
+	}
+
+	// No ViewRolloutPct gauge is set here, unlike PromoteView. That series
+	// tracks rollout *decisions*; a fresh registration has had none made
+	// about it yet, and seeding the gauge at the initial canary percentage
+	// would make an untouched registration indistinguishable from one an
+	// operator deliberately dialed to 10%.
+	s.writeJSON(w, http.StatusCreated, map[string]interface{}{
+		"view_name":   req.ViewName,
+		"version":     version,
+		"status":      string(views.StatusCanary),
+		"rollout_pct": views.InitialRolloutPct,
+	})
 }
 
 // ListViewOutput returns the computed windows for one (view_name, version)
