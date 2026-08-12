@@ -244,12 +244,20 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 	// closure.
 	inserted, restored, orphaned := 0, 0, 0
 
-	// WithTx opens transactions at Postgres's default READ COMMITTED. That
-	// is enough here: what the invariants need is atomicity — all of these
-	// statements commit together or none do — not isolation from
-	// concurrent writers, and a single ingestor is the only writer.
-	// MarkOrphaned carries its own structural guard against a concurrent
-	// confidence promoter.
+	// WithTx opens transactions at Postgres's default READ COMMITTED. What
+	// these invariants need is atomicity — all of these statements commit
+	// together or none do — and that is what READ COMMITTED already gives.
+	//
+	// It is not, however, true that nothing else writes concurrently. This
+	// pipeline is the only writer of commit_log and the only writer of
+	// swap_events rows, but cmd/indexer also runs ConfidencePromoter in a
+	// goroutine beside this one, on its own timer and in its own
+	// transactions, and that promoter writes swap_events.confidence and
+	// blocks.confidence for ranges this transaction may be touching at the
+	// same moment. That concurrency is real and is exactly why the guard
+	// against orphaning a finalized row is a predicate on the UPDATE itself
+	// rather than a check-then-act — see store.MarkOrphaned's doc comment,
+	// which is about this specific race and nothing else.
 	txErr := p.store.WithTx(ctx, func(tx *sql.Tx) error {
 		if ev != nil {
 			from, to := ev.CommonAncestor+1, ev.OldTip

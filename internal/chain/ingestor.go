@@ -195,7 +195,10 @@ func (i *Ingestor) SeedCursor(n uint64) {
 }
 
 // SetMetrics wires m into the ingestor so IngestionLag reflects how many
-// blocks are still pending ahead of each arriving head. cmd/indexer's
+// blocks are still pending *behind* each arriving head — the backlog
+// between the cursor and the head, not anything in front of it. See
+// ingestionLag below for the exact boundary and why head itself is
+// excluded; that comment is authoritative. cmd/indexer's
 // main() calls this once, with chain.DefaultMetrics; a test that wants to
 // assert on a specific value builds its own isolated
 // metrics.NewIndexerMetrics(prometheus.NewRegistry()) instead.

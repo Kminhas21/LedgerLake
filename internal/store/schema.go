@@ -18,12 +18,24 @@ var ErrSchemaOutOfDate = errors.New("store: database schema is missing a require
 // paired with the migration that provides it and a probe that answers
 // whether it is there yet.
 //
-// The probe runs the real operation inside a transaction that is always
-// rolled back, rather than reading pg_constraint or pg_attribute. That is
-// deliberate: what matters is whether the statement the indexer will
-// eventually execute succeeds, and a catalog query answers a different,
-// easier question. A constraint that was renamed, or a second CHECK on the
-// same column, makes the catalog look right while the write still fails.
+// Probes run inside a transaction that is always rolled back, and come in
+// two kinds, chosen per requirement rather than uniformly:
+//
+//   - A *presence* requirement ("does this table exist at all") is answered
+//     with to_regclass, which is a catalog lookup. There is nothing subtler
+//     to ask: a table either resolves or it does not, and no amount of
+//     executing a real statement would distinguish more cases than that.
+//     001, 002 and 004 are all of this kind.
+//   - A *behaviour* requirement is answered by attempting the real
+//     operation. 003 is the only one so far: it needs commit_log.operation
+//     to accept 'restore', so the probe INSERTs a row with that operation
+//     and lets the CHECK constraint answer. Reading pg_constraint instead
+//     would answer an easier, different question — a constraint that was
+//     renamed, or a second CHECK added on the same column, makes the
+//     catalog look right while the write still fails.
+//
+// The rule when adding one: ask the database the same question the running
+// code will ask it, and no weaker one.
 type schemaRequirement struct {
 	migration string
 	needs     string

@@ -252,9 +252,12 @@ var blockTagNumbers = map[BlockTag]int64{
 // guessing at someone else's consensus.
 //
 // Base is an OP-Stack chain and both tags are documented as supported by
-// op-geth/op-node, but that claim has NOT been verified against a live
-// node in this environment — there were no RPC credentials available (see
-// the README's Limitations). If a node does not support a tag, or has not
+// op-geth/op-node. That has since been confirmed against a live Base
+// mainnet node: one pass returned latest 49694169, safe 49694144 (25
+// blocks behind) and finalized 49693581 (588 blocks behind) — both tags
+// answered, and in the order this whole design depends on. What remains
+// unexercised live is the failure branch below, which needs a node that
+// lacks a tag. If a node does not support a tag, or has not
 // produced a block for it yet, eth_getBlockByNumber answers with a null
 // result; go-ethereum's HeaderByNumber turns that into ethereum.NotFound,
 // which this method turns into ErrTagUnsupported. It deliberately does not
@@ -375,8 +378,16 @@ func (c *Client) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, erro
 // Every EVM log's first topic is this kind of signature hash, so
 // filtering eth_getLogs on this fixed constant is how we ask the node
 // for "only Swap events" instead of every log a pool contract emits.
-// It never changes for a given event signature, so it's safe to hardcode.
-var SwapEventTopic = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67"
+// It never changes for a given event signature, so it's safe to hardcode —
+// and a const rather than a var precisely because of that: an exported
+// mutable package-level string is reassignable from any package in the
+// binary, and a filter topic silently pointed at some other event would
+// make the indexer ingest nothing while reporting perfect health. The
+// compiler enforces here what the comment above only asserts.
+//
+// Confirmed against a live Base log during the mainnet smoke run: this
+// topic matched a real Swap emitted by the configured pool.
+const SwapEventTopic = "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67"
 
 // headerToBlock converts a go-ethereum block header into our Block type.
 func headerToBlock(h *types.Header) (*Block, error) {

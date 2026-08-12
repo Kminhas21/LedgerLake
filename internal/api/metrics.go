@@ -1,8 +1,6 @@
 package api
 
 import (
-	"github.com/prometheus/client_golang/prometheus"
-
 	"miniedge/blockchain/internal/metrics"
 )
 
@@ -19,7 +17,15 @@ import (
 // specific values) builds its own with prometheus.NewRegistry() and
 // metrics.NewAPIMetrics, and calls Server.SetMetrics rather than reading or
 // writing DefaultMetricsRegistry.
-var DefaultMetricsRegistry = prometheus.NewRegistry()
+//
+// metrics.NewRegistry() rather than a bare prometheus.NewRegistry(): it
+// arrives with the standard Go runtime and process collectors already
+// registered, so cmd/api's /metrics carries go_goroutines and
+// process_resident_memory_bytes alongside the ledgerlake_* series. See that
+// function's doc comment for why a scrape missing them is worse than it
+// looks. A test builds a bare registry instead, since it is asserting on
+// this project's own collectors and has no use for the runtime's.
+var DefaultMetricsRegistry = metrics.NewRegistry()
 
 // DefaultMetrics is cmd/api's production APIMetrics instance, registered
 // against DefaultMetricsRegistry above and wired into every *Server

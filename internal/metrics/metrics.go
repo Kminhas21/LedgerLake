@@ -74,9 +74,42 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
+
+// NewRegistry builds the kind of Prometheus registry either binary should
+// serve: an isolated one (never prometheus.DefaultRegisterer, for the
+// reasons this package's doc comment gives at length) that already carries
+// the standard Go runtime and process collectors.
+//
+// Those two collectors are why this function exists rather than each
+// binary calling prometheus.NewRegistry() itself, which is what both did
+// before. A bare registry exposes only what this project explicitly
+// registers against it, so /metrics answered with ledgerlake_* series and
+// nothing else — no go_goroutines, no go_memstats_*, no
+// process_resident_memory_bytes, no process_cpu_seconds_total. Those are
+// the first series anyone who has operated a Go service looks for, and
+// they are what answers questions this project's own metrics cannot: a
+// goroutine count climbing without bound is a leak, and neither
+// ledgerlake_ingestion_lag_blocks nor ledgerlake_ingestor_consecutive_failures
+// would move while it happened. A scrape that is missing them is not
+// distinguishable, from the outside, from an exporter that is broken.
+//
+// MustRegister is safe here: the registry is created two lines above and
+// nothing else can have registered into it, so the only failure mode
+// (duplicate registration) cannot occur. A panic would mean this function
+// itself is wrong, which is a programming error rather than a runtime
+// condition to handle.
+func NewRegistry() *prometheus.Registry {
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(
+		collectors.NewGoCollector(),
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+	)
+	return reg
+}
 
 // IndexerMetrics holds every collector cmd/indexer's own process produces:
 // what it observed while following the chain and writing to Postgres. It

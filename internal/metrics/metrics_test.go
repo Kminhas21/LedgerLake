@@ -307,3 +307,53 @@ func TestServe_BindFailureReturnsError(t *testing.T) {
 	err := Serve(context.Background(), "this-is-not-a-valid-address", reg)
 	require.Error(t, err)
 }
+
+// TestNewRegistry_CarriesTheStandardRuntimeCollectors is the direct test
+// for a gap both binaries had: their registries were bare
+// prometheus.NewRegistry() values, so /metrics carried this project's own
+// application metrics and nothing else. go_goroutines and
+// process_resident_memory_bytes are the first two series anyone who works
+// with Prometheus checks when asked "is this process healthy", and their
+// absence is indistinguishable from a broken exporter.
+func TestNewRegistry_CarriesTheStandardRuntimeCollectors(t *testing.T) {
+	reg := NewRegistry()
+
+	families, err := reg.Gather()
+	require.NoError(t, err)
+
+	names := make(map[string]bool, len(families))
+	for _, f := range families {
+		names[f.GetName()] = true
+	}
+
+	assert.True(t, names["go_goroutines"], "the Go collector must be registered")
+	assert.True(t, names["go_info"], "the Go collector must be registered")
+
+	// The process collector is platform-specific: it exports a full set on
+	// Linux (where this ships) and a reduced one on Windows (where it is
+	// developed). Asserting on any process_* family rather than a named one
+	// keeps this test honest on both without pinning a platform detail.
+	var sawProcess bool
+	for name := range names {
+		if strings.HasPrefix(name, "process_") {
+			sawProcess = true
+			break
+		}
+	}
+	assert.True(t, sawProcess, "the process collector must be registered")
+}
+
+// TestNewRegistry_IsIsolatedPerCall proves NewRegistry hands back a fresh
+// registry every time rather than sharing one, which is what lets each
+// binary own its own (see internal/chain's and internal/api's metrics.go)
+// and what keeps a test's registry from colliding with a production one.
+func TestNewRegistry_IsIsolatedPerCall(t *testing.T) {
+	a, b := NewRegistry(), NewRegistry()
+	require.NotSame(t, a, b)
+
+	// Registering the same collector into both must work: if they shared
+	// state the second would panic on a duplicate.
+	c := prometheus.NewCounter(prometheus.CounterOpts{Name: "isolation_probe_total"})
+	a.MustRegister(c)
+	b.MustRegister(prometheus.NewCounter(prometheus.CounterOpts{Name: "isolation_probe_total"}))
+}
