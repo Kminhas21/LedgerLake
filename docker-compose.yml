@@ -9,10 +9,10 @@
 # does not start the application -- see scripts/run_local.sh for what to
 # run afterwards.
 #
-# A Dockerfile exists at the repo root now (added for deploy/k3s/, Task 16
-# -- see that directory's README), but this compose file deliberately does
-# not use it: it is not part of local dev, only of the k3s manifests' own
-# build/push step.
+# A Dockerfile exists at the repo root (added for deploy/k3s/ -- see that
+# directory's README), but this compose file deliberately does not use it:
+# it is not part of local dev, only of the k3s manifests' own build/push
+# step.
 #
 # No top-level `version:` key: Compose v2 (`docker compose`, not the old
 # standalone `docker-compose`) ignores it and warns on every invocation.
@@ -77,11 +77,23 @@ services:
       # nobody exposes beyond localhost; do not carry this into anything
       # that leaves a laptop.
       GF_SECURITY_ADMIN_PASSWORD: admin
-    # Ships with no datasource and no dashboard provisioned -- wiring
-    # Prometheus in as a datasource and building the actual dashboards is
-    # Task 17's job, not this one. Log in at http://localhost:3000
-    # (admin/admin) and there is deliberately nothing to look at yet beyond
-    # a blank Grafana instance.
+    # Both the Prometheus datasource and the LedgerLake Overview dashboard
+    # are provisioned from files in this repo, so `docker compose up -d
+    # grafana` produces a Grafana that already has something to show rather
+    # than a blank one an operator has to click through an import wizard on.
+    #
+    # Read-only mounts, deliberately: the files here are the source of truth.
+    # An edit made in the Grafana UI must not become a second, invisible copy
+    # of the dashboard that lives only in that container's sqlite database
+    # and disappears with it -- the same reasoning that keeps view rollout
+    # state in Postgres and nowhere else.
+    #
+    # grafana/dashboard.json refers to the datasource by the uid pinned in
+    # provisioning/datasources/prometheus.yml. The two have to agree; see
+    # that file's comment.
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboard.json:/var/lib/grafana/dashboards/ledgerlake-overview.json:ro
 
 volumes:
   # Named explicitly (rather than left as "<project>_pgdata") so it shows up

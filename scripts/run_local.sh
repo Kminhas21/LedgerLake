@@ -1,13 +1,20 @@
 #!/usr/bin/env bash
 #
-# Brings up local development infrastructure (Postgres, Prometheus,
-# Grafana) and applies migrations, so a fresh clone gets from "just cloned"
-# to "database ready" in one command. It does NOT start the indexer or the
-# API -- for local dev both binaries run on the host by design (see
-# docker-compose.yml's top comment), not from the Dockerfile at the repo
-# root (that exists only for deploy/k3s/, see that directory's README).
-# This script tells you exactly what to run for those at the end, rather
-# than implying `docker compose up` does it, which it does not.
+# Brings up local development infrastructure and applies migrations, so a
+# fresh clone gets from "just cloned" to "database ready" in one command. It
+# does NOT start the indexer or the API -- for local dev both binaries run
+# on the host by design (see docker-compose.yml's top comment), not from the
+# Dockerfile at the repo root (that exists only for deploy/k3s/, see that
+# directory's README). This script tells you exactly what to run for those
+# at the end, rather than implying `docker compose up` does it, which it
+# does not.
+#
+# Order matters and is deliberate: postgres, then migrations, then
+# Prometheus/Grafana as a best-effort last step whose failure is caught.
+# The monitoring stack is the only part that depends on pulling images from
+# Docker Hub, and under `set -e` a failed pull would otherwise abort the
+# script before the migrations ran -- leaving a database that looks healthy
+# and that every binary refuses to start against.
 #
 # Usage:
 #   ./scripts/run_local.sh
@@ -40,10 +47,14 @@ set +a
 
 : "${DATABASE_URL:?DATABASE_URL missing from .env -- .env.example should have set it; did something delete the line?}"
 
-# --- bring up infrastructure ---------------------------------------------
+# --- bring up postgres ---------------------------------------------------
 #
-# Only the three supporting services -- never the Go binaries, which this
-# project deliberately runs on the host, not in containers.
+# Postgres first and alone, before anything else is attempted. The database
+# is the only service this script actually *needs*: without it there is no
+# migrating and nothing to run the test suite or either binary against.
+# Prometheus and Grafana are brought up further down, after the migrations,
+# and their failure is explicitly not fatal -- see that section for why that
+# ordering is load-bearing rather than cosmetic.
 #
 # postgres gets special handling here that prometheus/grafana don't need:
 # docker-compose.yml pins the postgres service to container_name
@@ -64,19 +75,15 @@ if docker ps --format '{{.Names}}' | grep -qx "${PG_CONTAINER}"; then
   echo "instead of starting a second one. This is the same container the test"
   echo "suite and every other part of this project talk to; nothing about its"
   echo "data is touched by this script."
-  echo "Starting prometheus and grafana (docker compose up -d)..."
-  docker compose up -d prometheus grafana
 elif docker ps -a --format '{{.Names}}' | grep -qx "${PG_CONTAINER}"; then
   echo "Found ${PG_CONTAINER} (stopped) -- starting it directly so it keeps its"
   echo "existing data volume, instead of letting compose create a new container"
   echo "under the same name."
   docker start "${PG_CONTAINER}" >/dev/null
-  echo "Starting prometheus and grafana (docker compose up -d)..."
-  docker compose up -d prometheus grafana
 else
   echo "No ${PG_CONTAINER} container found -- first run on this machine."
-  echo "Starting postgres, prometheus, and grafana (docker compose up -d)..."
-  docker compose up -d postgres prometheus grafana
+  echo "Starting postgres (docker compose up -d postgres)..."
+  docker compose up -d postgres
 fi
 
 # --- wait for postgres to actually accept connections --------------------
@@ -112,29 +119,81 @@ fi
 echo "postgres is ready."
 
 # --- migrations ------------------------------------------------------
+#
+# Before observability, not after. This script runs under `set -euo
+# pipefail`, so any command that exits non-zero aborts it -- and the
+# monitoring stack is pulled from Docker Hub, which is the one step here
+# that fails for reasons having nothing to do with this project (a CDN
+# error, a rate limit, an offline laptop). When this ran first, a failed
+# image pull killed the script *before* the database was migrated, and a
+# newcomer following the README was left with a Postgres that looks fine and
+# refuses every binary with "database schema is missing a required
+# migration". The migration is the part that actually has to happen; a
+# dashboard is not.
 ./scripts/migrate.sh
+
+# --- observability, best effort ------------------------------------------
+#
+# Prometheus and Grafana are genuinely optional: nothing above needed them,
+# and both binaries, the test suite and every endpoint work without them.
+# So this section is explicitly allowed to fail without taking the script
+# down with it -- `|| monitoring_ok=false` suppresses the non-zero exit that
+# `set -e` would otherwise treat as fatal, and the summary below reports
+# honestly which of the two outcomes happened rather than printing URLs for
+# services that never started.
+monitoring_ok=true
+echo
+echo "Starting prometheus and grafana (optional -- failure here is not fatal)..."
+docker compose up -d prometheus grafana || monitoring_ok=false
 
 # --- summary ---------------------------------------------------------
 #
 # Every line below is something an operator can actually copy-paste and
 # run; nothing here implies `docker compose up` starts the application,
 # because it does not -- see this file's top comment.
+#
+# DATABASE_URL is printed with its password redacted. The credential is
+# ledger:ledger, a local-only default that is in .env.example and in
+# docker-compose.yml in plain sight -- but this output is the thing that
+# ends up in a terminal screenshot, and a screenshot showing a plaintext
+# password teaches the wrong habit regardless of how worthless that
+# particular password is.
+redacted_dsn="$(printf '%s' "${DATABASE_URL}" | sed -E 's#://([^:/@]+):[^@]*@#://\1:****@#')"
+
 cat <<EOF
 
 Ready.
 
-Infrastructure is up and the database is migrated:
-  - Postgres:    localhost:5432  (from .env: ${DATABASE_URL})
+The database is up and migrated:
+  - Postgres:    localhost:5432  (from .env: ${redacted_dsn})
+EOF
+
+if [ "${monitoring_ok}" = true ]; then
+  cat <<EOF
   - Prometheus:  http://localhost:9090
-  - Grafana:     http://localhost:3000  (admin/admin -- no datasource or
-                 dashboard is provisioned yet; that is Task 17's job)
+  - Grafana:     http://localhost:3000  (admin/admin -- the Prometheus
+                 datasource and the LedgerLake Overview dashboard are
+                 provisioned from grafana/, so both are there on first login)
+EOF
+else
+  cat <<EOF
+
+Prometheus/Grafana did NOT start. That is not fatal and nothing above
+depends on them -- the database is migrated and both binaries will run.
+Most often this is a Docker Hub image pull failing. Retry just that part
+with:
+    docker compose up -d prometheus grafana
+EOF
+fi
+
+cat <<EOF
 
 This script only started infrastructure. The Go binaries run on the host,
 not in a container, for local dev -- the Dockerfile at the repo root exists
 only for deploy/k3s/. To actually run something:
 
   Run the test suite:
-    export TEST_DATABASE_URL="${DATABASE_URL}"
+    export TEST_DATABASE_URL="\$DATABASE_URL"   # the DSN from your .env
     go test -p 1 ./...
 
   Start the API (needs only DATABASE_URL, already in .env):

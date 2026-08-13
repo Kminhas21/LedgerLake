@@ -77,7 +77,16 @@ fi
 IFS=$'\n' sorted=($(printf '%s\n' "${migration_files[@]}" | sort))
 unset IFS
 
-echo "migrate.sh: applying ${#sorted[@]} migration(s) to ${DATABASE_URL%%\?*} via the '${PG_CONTAINER}' container..."
+# Printed with the password replaced by ****, and with the query string
+# already stripped. The credential in the default DSN is ledger:ledger, a
+# local-only value sitting in plain sight in .env.example and
+# docker-compose.yml -- but this line is what appears in a terminal
+# screenshot, and echoing a plaintext password is a habit worth not having
+# regardless of which password it is. The real DATABASE_URL still reaches
+# psql below, unmodified; only what is displayed changes.
+redacted_dsn="$(printf '%s' "${DATABASE_URL%%\?*}" | sed -E 's#://([^:/@]+):[^@]*@#://\1:****@#')"
+
+echo "migrate.sh: applying ${#sorted[@]} migration(s) to ${redacted_dsn} via the '${PG_CONTAINER}' container..."
 
 # --- apply -----------------------------------------------------------
 #

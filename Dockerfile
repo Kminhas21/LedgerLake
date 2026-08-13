@@ -2,11 +2,11 @@
 #
 # Multi-stage build for LedgerLake's two binaries (cmd/indexer, cmd/api).
 #
-# There was no Dockerfile in this project before Task 16: Task 15
-# deliberately kept infrastructure in docker-compose.yml and ran both Go
+# This project had no Dockerfile for most of its life, on purpose:
+# docker-compose.yml keeps infrastructure in containers and runs both Go
 # binaries on the host, straight out of `go run` (see that file's top
-# comment and README's "Running it locally"). Task 16 needs one anyway --
-# without it, deploy/k3s/*.yaml would reference an image
+# comment and README's "Running it locally"). deploy/k3s/ needs one anyway
+# -- without it, deploy/k3s/*.yaml would reference an image
 # (ghcr.io/<user>/miniedge-blockchain:latest) that has never been built or
 # published, which is exactly the kind of "looks like it works" gap this
 # project's README works hard to avoid. This file, plus `docker build`

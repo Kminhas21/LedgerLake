@@ -1,0 +1,33 @@
+# Grafana datasource provisioning: the Prometheus that docker-compose.yml
+# brings up alongside it.
+#
+# Mounted read-only at /etc/grafana/provisioning/datasources, which Grafana
+# reads once at startup. This exists so `docker compose up -d grafana`
+# produces a Grafana that can already answer a query, instead of a blank one
+# an operator has to click through a datasource wizard on before any of this
+# project's panels can render.
+#
+# The URL is the compose *service* name, not the container_name and not
+# localhost. Inside the grafana container, "localhost" is grafana itself;
+# "prometheus" resolves over the compose network to the prometheus service.
+# The host port mapping (9090:9090) is irrelevant here -- this connection
+# never leaves the Docker network.
+#
+# uid is pinned rather than generated. grafana/dashboard.json refers to this
+# datasource by that exact uid, so the two have to agree by construction: a
+# generated uid would change per environment and every panel would provision
+# pointing at a datasource that does not exist. If you change it here, change
+# it there.
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    type: prometheus
+    uid: ledgerlake-prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    # Deleted and rewritten from this file on every Grafana start, so an
+    # edit made in the UI never silently becomes the source of truth. The
+    # file is.
+    editable: false

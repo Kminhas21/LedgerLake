@@ -1,6 +1,6 @@
 # Prometheus scrape config for local development.
 #
-# Task 14 gave LedgerLake two separate /metrics listeners, in two separate
+# LedgerLake has two separate /metrics listeners, in two separate
 # processes, on two separate ports -- so this file needs two separate scrape
 # jobs, not one:
 #

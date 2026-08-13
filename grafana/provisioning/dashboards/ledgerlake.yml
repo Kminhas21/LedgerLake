@@ -1,0 +1,31 @@
+# Grafana dashboard provisioning: load every dashboard JSON found under
+# /var/lib/grafana/dashboards at startup.
+#
+# docker-compose.yml mounts grafana/dashboard.json into that directory, so
+# the LedgerLake Overview dashboard is present the first time Grafana comes
+# up -- no manual "Import JSON" step, and no state that lives only in
+# whichever browser happened to do the import.
+#
+# A directory provider rather than a file-per-dashboard entry: adding a
+# second dashboard later means dropping another JSON file into the mount and
+# nothing else, which is the same reasoning scripts/migrate.sh uses for
+# globbing migrations/*.up.sql instead of hardcoding a list.
+apiVersion: 1
+
+providers:
+  - name: ledgerlake
+    orgId: 1
+    folder: ""
+    type: file
+    # The dashboards are files in this repo, so the UI must not be able to
+    # fork them invisibly: an operator can still explore and save-as, but
+    # cannot leave the provisioned copy edited in a way that survives a
+    # restart and diverges from what is committed here.
+    disableDeletion: false
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards
+      # Keeps a dashboard's own "folder" behaviour predictable when more
+      # than one is present later; with a single flat file it changes
+      # nothing today.
+      foldersFromFilesStructure: false

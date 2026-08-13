@@ -44,8 +44,8 @@ and has no such constraint.
 These manifests require an existing, reachable Postgres and take its DSN
 via `DATABASE_URL` — there is no `postgres.yaml`, no `StatefulSet`, no PVC.
 
-This mirrors a boundary the project already drew in `docker-compose.yml`
-(Task 15): infrastructure is separate from the application, and the
+This mirrors a boundary the project already drew in `docker-compose.yml`:
+infrastructure is separate from the application, and the
 application only ever speaks to Postgres over a connection string, never by
 assuming it can also manage that database's lifecycle. A `StatefulSet` +
 PVC is a real, defensible alternative — Kubernetes-native, no external
@@ -155,6 +155,35 @@ to bind. What already protects this workload without that risk: the binary
 calls `os.Exit(1)` on every failure that should actually stop it (bad
 config, an unreachable database, a halted pipeline), and Kubernetes already
 restarts a container on a nonzero exit — no probe required for that.
+
+## Nothing in-cluster can scrape the indexer yet
+
+`ingestor.yaml` declares `containerPort: 9100` and there is deliberately no
+`Service` in front of it — a metrics port is not traffic anyone routes to.
+The consequence has to be said out loud, because `containerPort` alone reads
+like it finished the job: **a cluster-side Prometheus has no way to find that
+endpoint.** `containerPort` is documentation, not a network object; it
+creates no DNS name and no stable address. Kubernetes service discovery in
+Prometheus finds targets through Endpoints, and a `Deployment` with no
+`Service` produces none.
+
+The two ways to close that, neither of which is in this directory:
+
+- A **headless `Service`** (`clusterIP: None`) selecting the ingestor pod and
+  naming port 9100. That is enough for `kubernetes_sd_config` with
+  `role: endpoints` to discover the pod, and it is the option that needs no
+  operator beyond Prometheus itself.
+- A **`PodMonitor`** (or `ServiceMonitor`, alongside the headless Service) if
+  the cluster runs the Prometheus Operator, which is the more idiomatic
+  choice where the CRDs already exist.
+
+Neither is committed here for the same reason nothing else in this directory
+is applied: there is no cluster to try it against, and shipping a manifest
+whose selector has never matched a running pod would be exactly the "looks
+like it works" gap the rest of this README is careful to avoid. The local
+story is different and does work — `prometheus.yml` at the repo root scrapes
+`host.docker.internal:9100` directly, because both binaries run on the host
+there and no discovery is involved.
 
 ## Secrets
 
