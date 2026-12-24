@@ -485,9 +485,10 @@ section is honest.
    December 2026 after the RPC paths were reworked, with a hard kill, an
    offline gap and a restart in the middle: 304 consecutive blocks, every
    parent hash linking, `commit_log` replaying to the canonical count, no
-   errors. Base was producing about five blocks a second by then. The run was
-   shorter than the ~20 minutes Base takes to finalize, so promotion to
-   `finalized` by block hash is proven against Postgres, not yet live.
+   errors. Base was producing about five blocks a second by then. A
+   separate 15-minute run stored 4,505 consecutive blocks and saw the first
+   436 promoted to `finalized`; 60 stored hashes sampled across it all matched
+   the node.
 2. **A longer run found a real defect, and it is fixed.** An accidental
    unattended run stayed up against live Base for four days. The first ~13.6
    hours ingested cleanly — ~24,000 blocks, 2,379 append commits, zero
