@@ -415,6 +415,13 @@ func (c *viewRolloutPctCollector) Collect(ch chan<- prometheus.Metric) {
 // Serve was called with.
 const shutdownTimeout = 10 * time.Second
 
+// Bounds on a slow or idle client, matching internal/api/server.go's.
+const (
+	readHeaderTimeout = 5 * time.Second
+	readTimeout       = 30 * time.Second
+	idleTimeout       = 60 * time.Second // longer than a Prometheus scrape interval
+)
+
 // Serve runs a bare HTTP server exposing only /metrics, gathered from
 // gatherer, until ctx is cancelled -- then shuts it down gracefully and
 // returns nil, the same clean-stop contract internal/api/server.go's Serve
@@ -431,7 +438,8 @@ const shutdownTimeout = 10 * time.Second
 func Serve(ctx context.Context, addr string, gatherer prometheus.Gatherer) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{}))
-	srv := &http.Server{Addr: addr, Handler: mux}
+	srv := &http.Server{Addr: addr, Handler: mux,
+		ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readTimeout, IdleTimeout: idleTimeout}
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()

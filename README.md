@@ -240,7 +240,7 @@ puts it behind whatever the environment already provides.
 GET  /health                          liveness (does not touch the DB, on purpose)
 GET  /metrics                         Prometheus — API-side collectors only
 GET  /events                          most recent canonical swaps, newest first (cap 100)
-GET  /events/{as_of_block}            canonical chain truncated at a height, oldest first
+GET  /events/{as_of_block}            canonical chain truncated at a height, oldest first (max 10,000 rows)
 GET  /tables/{name}                   row count, plus latest commit for swap_events
 GET  /reorgs                          commit_log rows with operation rollback|restore
 GET  /views                           every registered view version and its rollout state
@@ -258,16 +258,26 @@ different column sets** — `/events` omits `sender` and `liquidity`, both omit
 `parent_hash`, `ingested_at`, `confidence` and `status`, and they sort in
 opposite directions. Use `POST /query` for a specific projection.
 
+`/events/{as_of_block}` and `/query` refuse, with a 400, any result above
+10,000 rows rather than truncating it; narrow with `POST /query` and a
+`block_number` range.
+
 Every non-2xx is `{"error": "..."}` with a matching status — including an
 unrecovered panic, which is why this package carries its own recovery
 middleware rather than chi's (chi's answers with a bare, bodiless 500). 4xx
 messages are written to be shown to a caller; 5xx is always the fixed string
 `internal server error`, with the real cause logged server-side, so a
-database outage or a leaked DSN can never surface in a response body.
+database outage or a leaked DSN can never surface in a response body. Unknown
+routes (404) and wrong methods (405, with `Allow`) use the same shape. Database
+reads are cut off after 10s (a 500), and both HTTP listeners drop clients that
+are slow to send a request or sit idle. Values
+the database cannot hold — out-of-range integers, heights or view versions,
+malformed timestamps, NUL bytes — are a 400, not a 500.
 
 **`/query` is a hand-written recursive-descent parser** over exactly one
 statement shape — no `OR`, parens, `ORDER BY`, joins or aggregates — with
 results always ordered by `(block_number, log_index)`.
+`=` and `!=` on the address and hash columns ignore hex case.
 
 ```
 SELECT <cols | *> FROM swap_events [WHERE <col> <op> <lit> [AND ...]] [AS OF <block>]
