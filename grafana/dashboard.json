@@ -266,7 +266,7 @@
       "id": 6,
       "type": "stat",
       "title": "View rollout percentage",
-      "description": "ledgerlake_view_rollout_pct{job=\"api\"}, labelled view_name/version -- the current canary rollout percentage of a materialized view definition, moved only by POST /views/{name}/promote. A series is deliberately removed, not zeroed, the moment a version reaches rolled_back (internal/metrics doc comment): 0% would be indistinguishable from \"just registered, not yet promoted\", so absence is the only honest way to represent a version that was pulled. If nothing appears here, either no view has been registered/promoted yet, or every promoted version has since been rolled back -- check GET /views for the authoritative rollout state, this panel cannot distinguish the two absent cases from each other.",
+      "description": "ledgerlake_view_rollout_pct{job=\"api\"}, labelled view_name/version -- the stored rollout percentage of a materialized view definition, read from materialized_views at scrape time and moved by POST /views/{name}/promote. A series is deliberately removed, not zeroed, the moment a version reaches rolled_back (internal/metrics doc comment): 0% would be indistinguishable from \"just registered, not yet promoted\", so absence is the only honest way to represent a version that was pulled. If nothing appears here, either no view has been registered yet, or every registered version has since been rolled back -- check GET /views for the authoritative rollout state, this panel cannot distinguish the two absent cases from each other.",
       "datasource": {
         "type": "prometheus",
         "uid": "ledgerlake-prometheus"
@@ -282,7 +282,7 @@
           "unit": "percent",
           "min": 0,
           "max": 100,
-          "noValue": "no live rollout (none promoted yet, or all rolled back)",
+          "noValue": "no rollout to show (no views registered, or all rolled back)",
           "thresholds": {
             "mode": "absolute",
             "steps": [

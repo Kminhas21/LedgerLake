@@ -222,8 +222,8 @@ hit, and it re-counts afterwards and aborts if anything changed, because being
 silently *skipped* is not the same as being handled. This replaced a
 check-then-act version proven racy under `READ COMMITTED`. View rollout uses
 the same shape one layer up: read status and percentage, decide legality, then
-`UPDATE ... WHERE status = <read> AND rollout_pct = <read>`, with zero rows matched reported as
-`ErrLostRace` rather than clobbered.
+`UPDATE ... WHERE status = <read> AND rollout_pct = <read>`, with zero rows
+matched reported as `ErrLostRace` rather than clobbered.
 
 What is *not* here: multi-writer version-conflict detection on the commit
 log. `parent_version_id` is populated and walkable, but it is lineage, not
@@ -324,7 +324,9 @@ cmd/indexer  :9100   ledgerlake_reorgs_detected_total{depth_bucket=}   counter
 
 Four decisions worth naming. `ledgerlake_view_rollout_pct` is *absent* rather
 than zero once a version is rolled back — an absent series and a 0% rollout
-are different facts. Reorg counters are incremented only *after* the
+are different facts. It is read from `materialized_views` at scrape time, so
+every other registered version is reported, across restarts, with its stored
+percentage. Reorg counters are incremented only *after* the
 transaction commits, so a rolled-back write is never counted. A bind failure
 on `:9100` is logged loudly while ingestion continues: instrumentation never
 gains the power to stop the indexer. And

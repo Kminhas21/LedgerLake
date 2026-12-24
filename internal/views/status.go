@@ -81,12 +81,13 @@ func CurrentStatus(ctx context.Context, tx *sql.Tx, viewName string, version int
 // rollback reason for one view version -- but only if its status and rollout
 // percentage are still exactly `from` and `fromPct` at the moment the UPDATE
 // actually runs (status alone misses a promote within one band). Those two
-// predicates in the WHERE below are the entire compare-and-swap: folding "is this still the row I decided about" into
-// the same statement that changes it, rather than checking it with a
-// separate SELECT first, is what makes the write atomic against a
-// concurrent writer under READ COMMITTED. A read-then-write pair that
-// checks in one statement and writes in another has a window between them
-// where another transaction can commit a change; this project has already
+// predicates in the WHERE below are the entire compare-and-swap: folding
+// "is this still the row I decided about" into the same statement that
+// changes it, rather than checking it with a separate SELECT first, is what
+// makes the write atomic against a concurrent writer under READ COMMITTED. A
+// read-then-write pair that checks in one statement and writes in another has
+// a window between them where another transaction can commit a change; this
+// project has already
 // paid for that lesson once (Task 5's finalized-row guard was moved from a
 // check-then-act pattern back to a DML predicate after it proved racy
 // under READ COMMITTED -- see internal/store/reorg_store.go's MarkOrphaned
