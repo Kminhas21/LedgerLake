@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/url"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
@@ -82,29 +83,44 @@ type Client struct {
 	// retrier.effective -- so a *Client built without New (as
 	// client_test.go's TestBlockByTag_RejectsUnknownTag does) still works.
 	retry retrier
+
+	// redact strips the RPC URLs' secrets from every error (see redact.go).
+	redact redactor
 }
 
 // New connects to a Base node's WebSocket and HTTP RPC endpoints and
 // returns a ready-to-use Client. Both URLs are required: an empty URL
 // means the caller forgot to configure it, so we fail fast instead of
 // silently limping along with half a client.
+//
+// Errors from New and from every Client method keep at most the scheme and host
+// of an RPC URL, so they are safe to log.
 func New(ctx context.Context, wsURL, httpURL string) (*Client, error) {
 	if wsURL == "" || httpURL == "" {
 		return nil, fmt.Errorf("chain: empty RPC URL")
 	}
 
+	var redact redactor
+	for _, u := range []struct{ name, raw string }{{"ws", wsURL}, {"http", httpURL}} {
+		// The parse error is dropped on purpose: it quotes pieces of the URL.
+		if _, err := url.Parse(u.raw); err != nil {
+			return nil, fmt.Errorf("chain: malformed %s URL", u.name)
+		}
+		redact.add(u.raw)
+	}
+
 	ws, err := rpc.DialWebsocket(ctx, wsURL, "")
 	if err != nil {
-		return nil, fmt.Errorf("chain: dial ws: %w", err)
+		return nil, redact.wrap(fmt.Errorf("chain: dial ws: %w", err))
 	}
 
 	httpClient, err := ethclient.DialContext(ctx, httpURL)
 	if err != nil {
 		ws.Close()
-		return nil, fmt.Errorf("chain: dial http: %w", err)
+		return nil, redact.wrap(fmt.Errorf("chain: dial http: %w", err))
 	}
 
-	return &Client{ws: ws, http: httpClient, retry: newRetrier()}, nil
+	return &Client{ws: ws, http: httpClient, retry: newRetrier(), redact: redact}, nil
 }
 
 // Close releases both underlying RPC connections. Safe to call once; not
@@ -127,7 +143,7 @@ func (c *Client) LatestBlock(ctx context.Context) (*Block, error) {
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("chain: latest header: %w", err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: latest header: %w", err))
 	}
 	return headerToBlock(h)
 }
@@ -141,7 +157,7 @@ func (c *Client) BlockByNumber(ctx context.Context, n uint64) (*Block, error) {
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("chain: block %d: %w", n, err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: block %d: %w", n, err))
 	}
 	return headerToBlock(h)
 }
@@ -163,7 +179,7 @@ func (c *Client) BlockByHash(ctx context.Context, hash string) (*Block, error) {
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("chain: block %s: %w", hash, err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: block %s: %w", hash, err))
 	}
 	return headerToBlock(h)
 }
@@ -193,7 +209,7 @@ func (c *Client) Logs(ctx context.Context, fromBlock, toBlock uint64, addr strin
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("chain: getLogs %d-%d: %w", fromBlock, toBlock, err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: getLogs %d-%d: %w", fromBlock, toBlock, err))
 	}
 
 	out := make([]Log, 0, len(raw))
@@ -276,9 +292,9 @@ func (c *Client) BlockByTag(ctx context.Context, tag BlockTag) (*Block, error) {
 	})
 	if err != nil {
 		if errors.Is(err, ethereum.NotFound) {
-			return nil, fmt.Errorf("chain: tag %q: %w", tag, ErrTagUnsupported)
+			return nil, c.redact.wrap(fmt.Errorf("chain: tag %q: %w", tag, ErrTagUnsupported))
 		}
-		return nil, fmt.Errorf("chain: block tag %q: %w", tag, err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: block tag %q: %w", tag, err))
 	}
 	return headerToBlock(h)
 }
@@ -295,7 +311,7 @@ func (c *Client) ChainID(ctx context.Context) (uint64, error) {
 		return err
 	})
 	if err != nil {
-		return 0, fmt.Errorf("chain: chain id: %w", err)
+		return 0, c.redact.wrap(fmt.Errorf("chain: chain id: %w", err))
 	}
 	return id.Uint64(), nil
 }
