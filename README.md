@@ -320,6 +320,7 @@ cmd/indexer  :9100   ledgerlake_reorgs_detected_total{depth_bucket=}   counter
                      ledgerlake_confidence_safe_height                 gauge
                      ledgerlake_confidence_finalized_height            gauge
                      ledgerlake_ingestor_consecutive_failures          gauge
+                     ledgerlake_last_head_timestamp_seconds            gauge
 ```
 
 Four decisions worth naming. `ledgerlake_view_rollout_pct` is *absent* rather
@@ -330,7 +331,10 @@ on `:9100` is logged loudly while ingestion continues: instrumentation never
 gains the power to stop the indexer. And
 `ledgerlake_ingestor_consecutive_failures` exists because lag alone cannot
 tell a draining backlog from a wedge — both leave lag elevated, only a wedge
-leaves this nonzero.
+leaves this nonzero. Neither moves if heads stop arriving at all, so
+`ledgerlake_last_head_timestamp_seconds` records the last one: alert on
+`time() - ledgerlake_last_head_timestamp_seconds > 120`. The indexer also gives
+every RPC attempt 15s, and resubscribes after 60s without a head.
 
 `prometheus.yml` scrapes both targets, and `grafana/provisioning/` wires the
 datasource and the dashboard into the Grafana service in
