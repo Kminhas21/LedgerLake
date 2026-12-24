@@ -157,8 +157,8 @@ type retrier struct {
 	// attemptTimeout bounds each call of fn, so a node that never answers
 	// cannot block the caller.
 	attemptTimeout time.Duration
-	jitter      func(time.Duration) time.Duration
-	sleep       func(ctx context.Context, d time.Duration) error
+	jitter         func(time.Duration) time.Duration
+	sleep          func(ctx context.Context, d time.Duration) error
 }
 
 // newRetrier builds a retrier with production defaults.
