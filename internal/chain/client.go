@@ -141,7 +141,7 @@ func (c *Client) Close() {
 // LatestBlock returns the chain's current head block.
 func (c *Client) LatestBlock(ctx context.Context) (*Block, error) {
 	var h *types.Header
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		h, err = c.http.HeaderByNumber(ctx, nil) // nil block number means "latest" in ethclient
 		return err
@@ -155,7 +155,7 @@ func (c *Client) LatestBlock(ctx context.Context) (*Block, error) {
 // BlockByNumber returns the block header at height n.
 func (c *Client) BlockByNumber(ctx context.Context, n uint64) (*Block, error) {
 	var h *types.Header
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		h, err = c.http.HeaderByNumber(ctx, new(big.Int).SetUint64(n))
 		return err
@@ -177,7 +177,7 @@ func (c *Client) BlockByNumber(ctx context.Context, n uint64) (*Block, error) {
 // rather than handing back whatever it currently has at that height.
 func (c *Client) BlockByHash(ctx context.Context, hash string) (*Block, error) {
 	var h *types.Header
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		h, err = c.http.HeaderByHash(ctx, common.HexToHash(hash))
 		return err
@@ -210,7 +210,7 @@ func (c *Client) Logs(ctx context.Context, blockHash, addr string) ([]Log, error
 	}
 
 	var raw []types.Log
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		raw, err = c.http.FilterLogs(ctx, query)
 		return err
@@ -292,7 +292,7 @@ func (c *Client) BlockByTag(ctx context.Context, tag BlockTag) (*Block, error) {
 		return nil, fmt.Errorf("chain: block tag %q is not one of %q/%q", tag, SafeTag, FinalizedTag)
 	}
 	var h *types.Header
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		h, err = c.http.HeaderByNumber(ctx, big.NewInt(num))
 		return err
@@ -312,7 +312,7 @@ func (c *Client) BlockByTag(ctx context.Context, tag BlockTag) (*Block, error) {
 // actually the network the caller thinks it is.
 func (c *Client) ChainID(ctx context.Context) (uint64, error) {
 	var id *big.Int
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		id, err = c.http.ChainID(ctx)
 		return err
