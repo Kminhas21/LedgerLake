@@ -54,6 +54,11 @@ type PromotionResult struct {
 // exclusion, the safe UPDATE would demote that row right back down inside
 // the same transaction it was just promoted in.
 //
+// # Lock order
+//
+// swap_events is updated before blocks, the order MarkOrphaned uses. The two
+// run concurrently over the same heights, so opposite orders would deadlock.
+//
 // # Only canonical rows
 //
 // swap_events additionally requires status = 'canonical'. An orphaned row
@@ -81,32 +86,6 @@ func PromoteConfidence(ctx context.Context, tx *sql.Tx, safeHeight, finalizedHei
 	var r PromotionResult
 
 	res, err := tx.ExecContext(ctx, `
-		UPDATE blocks
-		SET confidence = 'finalized'
-		WHERE block_number <= $1
-		  AND confidence <> 'finalized'
-	`, finalizedHeight)
-	if err != nil {
-		return r, fmt.Errorf("store: promote confidence: blocks -> finalized: %w", err)
-	}
-	if r.BlocksPromotedToFinalized, err = res.RowsAffected(); err != nil {
-		return r, fmt.Errorf("store: promote confidence: blocks -> finalized rows affected: %w", err)
-	}
-
-	res, err = tx.ExecContext(ctx, `
-		UPDATE blocks
-		SET confidence = 'safe'
-		WHERE block_number <= $1
-		  AND confidence NOT IN ('safe', 'finalized')
-	`, safeHeight)
-	if err != nil {
-		return r, fmt.Errorf("store: promote confidence: blocks -> safe: %w", err)
-	}
-	if r.BlocksPromotedToSafe, err = res.RowsAffected(); err != nil {
-		return r, fmt.Errorf("store: promote confidence: blocks -> safe rows affected: %w", err)
-	}
-
-	res, err = tx.ExecContext(ctx, `
 		UPDATE swap_events
 		SET confidence = 'finalized'
 		WHERE block_number <= $1
@@ -132,6 +111,32 @@ func PromoteConfidence(ctx context.Context, tx *sql.Tx, safeHeight, finalizedHei
 	}
 	if r.SwapEventsPromotedToSafe, err = res.RowsAffected(); err != nil {
 		return r, fmt.Errorf("store: promote confidence: swap_events -> safe rows affected: %w", err)
+	}
+
+	res, err = tx.ExecContext(ctx, `
+		UPDATE blocks
+		SET confidence = 'finalized'
+		WHERE block_number <= $1
+		  AND confidence <> 'finalized'
+	`, finalizedHeight)
+	if err != nil {
+		return r, fmt.Errorf("store: promote confidence: blocks -> finalized: %w", err)
+	}
+	if r.BlocksPromotedToFinalized, err = res.RowsAffected(); err != nil {
+		return r, fmt.Errorf("store: promote confidence: blocks -> finalized rows affected: %w", err)
+	}
+
+	res, err = tx.ExecContext(ctx, `
+		UPDATE blocks
+		SET confidence = 'safe'
+		WHERE block_number <= $1
+		  AND confidence NOT IN ('safe', 'finalized')
+	`, safeHeight)
+	if err != nil {
+		return r, fmt.Errorf("store: promote confidence: blocks -> safe: %w", err)
+	}
+	if r.BlocksPromotedToSafe, err = res.RowsAffected(); err != nil {
+		return r, fmt.Errorf("store: promote confidence: blocks -> safe rows affected: %w", err)
 	}
 
 	return r, nil

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -162,4 +163,39 @@ func TestPromoteConfidence_BlocksAndSwapEventsAgree(t *testing.T) {
 		assert.Equal(t, confidenceOf(t, s, "blocks", n), confidenceOf(t, s, "swap_events", n),
 			"blocks and swap_events must agree on height %d's confidence", n)
 	}
+}
+
+// TestPromoteConfidence_LocksTablesInMarkOrphanedsOrder overlaps the two: the
+// reorg already holds the swap row at height 3 when promotion reaches it, then
+// goes on to delete the blocks row. Promotion holding that blocks row by then
+// would deadlock, and a reorg that fails to persist halts the pipeline.
+func TestPromoteConfidence_LocksTablesInMarkOrphanedsOrder(t *testing.T) {
+	s := openTestStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	seedChain(t, s, 1, 3)
+
+	promoted := make(chan error, 1)
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "SELECT 1 FROM swap_events WHERE block_number = 3 FOR UPDATE"); err != nil {
+			return err
+		}
+		go func() {
+			promoted <- s.WithTx(ctx, func(tx *sql.Tx) error {
+				_, err := PromoteConfidence(ctx, tx, 3, 3)
+				return err
+			})
+		}()
+		require.Eventually(t, func() bool {
+			var waiting bool
+			err := s.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+				WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting)
+			return err == nil && waiting
+		}, 10*time.Second, 10*time.Millisecond, "promotion never reached the locked row")
+		_, err := s.MarkOrphaned(ctx, tx, 3, 3)
+		return err
+	}), "the reorg must win")
+
+	require.NoError(t, <-promoted)
+	assert.Equal(t, "unsafe", confidenceOf(t, s, "swap_events", 3))
 }
