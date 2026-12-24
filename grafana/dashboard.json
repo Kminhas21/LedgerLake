@@ -318,6 +318,7 @@
             "uid": "ledgerlake-prometheus"
           },
           "expr": "ledgerlake_view_rollout_pct{job=\"api\"}",
+          "instant": true,
           "legendFormat": "{{view_name}} v{{version}}"
         }
       ]
