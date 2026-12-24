@@ -37,6 +37,37 @@ type Anchor struct {
 // next pass starts from the new history.
 var ErrAnchorMoved = errors.New("store: promotion anchor is no longer stored")
 
+// PromotionTop returns the highest height promotion may reach: the end of the
+// run of blocks with no hole that starts at the highest finalized one, or at the
+// lowest block while none is finalized. An empty blocks table returns 0.
+//
+// It answers ResumePoint's question at a cost that does not grow with history,
+// because a promoter asks it every minute. Skipping the finalized blocks is safe:
+// MarkOrphaned never deletes one, so no new hole can open among them.
+func PromotionTop(ctx context.Context, tx *sql.Tx) (uint64, error) {
+	var n uint64
+	err := tx.QueryRowContext(ctx, `
+		SELECT block_number
+		FROM (
+			SELECT block_number, lead(block_number) OVER (ORDER BY block_number) AS next
+			FROM blocks
+			WHERE block_number >= COALESCE(
+				(SELECT block_number FROM blocks WHERE confidence = 'finalized' ORDER BY block_number DESC LIMIT 1),
+				(SELECT min(block_number) FROM blocks))
+		) AS tail
+		WHERE next IS DISTINCT FROM block_number + 1
+		ORDER BY block_number
+		LIMIT 1
+	`).Scan(&n)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("store: promotion top: %w", err)
+	}
+	return n, nil
+}
+
 // PromoteConfidence advances confidence tiers on both blocks and
 // swap_events, in the given transaction, so the two tables can never
 // disagree about a height's confidence. safe and finalized are blocks the

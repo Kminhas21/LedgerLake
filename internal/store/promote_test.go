@@ -252,3 +252,43 @@ func TestPromoteConfidence_StopsWhereParentHashesStopLinking(t *testing.T) {
 		assert.Equal(t, want, confidenceOf(t, s, "swap_events", n), "height %d", n)
 	}
 }
+
+// PromotionTop answers like ResumePoint while looking only at history from the
+// highest finalized block up.
+func TestPromotionTop(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name        string
+		stored      []uint64
+		finalizedTo uint64
+		want        uint64
+	}{
+		{"empty store", nil, 0, 0},
+		{"nothing finalized", []uint64{3, 4, 5}, 0, 5},
+		{"everything finalized", []uint64{1, 2, 3}, 3, 3},
+		{"no hole", []uint64{1, 2, 3, 4, 5}, 2, 5},
+		{"hole inside the unfinalized tail", []uint64{1, 2, 3, 4, 6, 7}, 2, 4},
+		{"hole directly above the finalized blocks", []uint64{1, 2, 4, 5}, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := s.DB.ExecContext(ctx, "TRUNCATE blocks")
+			require.NoError(t, err)
+			var top uint64
+			require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+				for _, n := range tc.stored {
+					if err := AppendBlock(ctx, tx, newTestBlock(n)); err != nil {
+						return err
+					}
+				}
+				if _, err := tx.ExecContext(ctx, "UPDATE blocks SET confidence = 'finalized' WHERE block_number <= $1", tc.finalizedTo); err != nil {
+					return err
+				}
+				var err error
+				top, err = PromotionTop(ctx, tx)
+				return err
+			}))
+			assert.Equal(t, tc.want, top)
+		})
+	}
+}

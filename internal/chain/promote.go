@@ -126,7 +126,7 @@ func (p *ConfidencePromoter) RunPromotion(ctx context.Context) error {
 	var top uint64
 	err = p.store.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		top, _, err = p.store.ResumePoint(ctx, tx)
+		top, err = store.PromotionTop(ctx, tx)
 		return err
 	})
 	if err != nil {
