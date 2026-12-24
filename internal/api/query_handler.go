@@ -25,7 +25,7 @@ const maxQuerySQLBytes = 64 << 10
 // over a growing table, or a Postgres instance under load, can still tie
 // up a connection indefinitely without one. internal/query's own MaxRows
 // caps how much data comes back; this caps how long the server will wait
-// for it.
+// for it. The GET routes use the same bound (see withQueryDeadline).
 const queryTimeout = 10 * time.Second
 
 // queryRequest is the POST /query request body: one SQL statement,

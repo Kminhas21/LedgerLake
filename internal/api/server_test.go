@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -57,6 +58,8 @@ func TestUnknownRoute_Returns404(t *testing.T) {
 	s := NewServer(nil, nil)
 	rec := doRequest(s, http.MethodGet, "/no/such/route", nil)
 	assert.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Equal(t, "application/json; charset=utf-8", rec.Header().Get("Content-Type"))
+	assert.JSONEq(t, `{"error":"not found"}`, rec.Body.String())
 }
 
 // TestWrongMethod_Returns405 proves the router enforces which HTTP method
@@ -64,8 +67,17 @@ func TestUnknownRoute_Returns404(t *testing.T) {
 // not silently succeed as if the method didn't matter.
 func TestWrongMethod_Returns405(t *testing.T) {
 	s := NewServer(nil, nil)
-	rec := doRequest(s, http.MethodPost, "/events", nil)
-	assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+	for path, allow := range map[string][]string{
+		"/events":               {"GET"},
+		"/query":                {"POST"},
+		"/views":                {"GET", "POST"},
+		"/views/price/rollback": {"POST"},
+	} {
+		rec := doRequest(s, http.MethodDelete, path, nil)
+		assert.Equal(t, http.StatusMethodNotAllowed, rec.Code, path)
+		assert.Equal(t, allow, rec.Header().Values("Allow"), path)
+		assert.JSONEq(t, `{"error":"method not allowed"}`, rec.Body.String(), path)
+	}
 }
 
 // TestRecoverer_PanicProducesTheOneErrorShape is the direct test for the
@@ -175,4 +187,56 @@ func TestServe_BindFailureReturnsError(t *testing.T) {
 	s := NewServer(nil, nil)
 	err := s.Serve(context.Background(), "this-is-not-a-valid-address")
 	require.Error(t, err)
+}
+
+// TestServe_DropsAClientThatNeverFinishesItsHeaders proves a stalled client
+// cannot hold a connection open forever.
+func TestServe_DropsAClientThatNeverFinishesItsHeaders(t *testing.T) {
+	const addr = "127.0.0.1:19193"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = NewServer(nil, nil).Serve(ctx, addr) }()
+
+	var conn net.Conn
+	require.Eventually(t, func() bool {
+		c, err := net.Dial("tcp", addr)
+		conn = c
+		return err == nil
+	}, 2*time.Second, 20*time.Millisecond)
+	defer conn.Close()
+
+	_, err := io.WriteString(conn, "GET /health HTTP/1.1\r\n")
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(8*time.Second)))
+	_, err = io.ReadAll(conn)
+	assert.NoError(t, err, "the server must close the connection, not wait for the rest")
+}
+
+// TestReadRoutes_GiveUpAtTheQueryDeadline locks every table the GET routes read,
+// so each query blocks until its deadline: a server-side failure, not a 400.
+func TestReadRoutes_GiveUpAtTheQueryDeadline(t *testing.T) {
+	s := openTestServer(t)
+	s.queryDeadline = 200 * time.Millisecond
+
+	tx, err := s.DB.BeginTx(context.Background(), nil)
+	require.NoError(t, err)
+	defer func() { _ = tx.Rollback() }()
+	_, err = tx.Exec("LOCK TABLE swap_events, commit_log, materialized_views, view_output IN ACCESS EXCLUSIVE MODE")
+	require.NoError(t, err)
+
+	for _, path := range []string{
+		"/events", "/events/5", "/tables/swap_events", "/reorgs", "/views", "/views/price/output?version=1",
+	} {
+		done := make(chan *httptest.ResponseRecorder, 1)
+		go func() { done <- doRequest(s, http.MethodGet, path, nil) }()
+		select {
+		case rec := <-done:
+			assert.Equal(t, http.StatusInternalServerError, rec.Code, path)
+			assert.JSONEq(t, `{"error":"internal server error"}`, rec.Body.String(), path)
+		case <-time.After(3 * time.Second):
+			_ = tx.Rollback()
+			<-done
+			t.Fatalf("%s had no query deadline", path)
+		}
+	}
 }

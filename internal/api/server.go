@@ -94,6 +94,14 @@ import (
 // closes. Without a bound, http.Server.Shutdown waits indefinitely.
 const shutdownTimeout = 10 * time.Second
 
+// Bounds on a slow or idle client. There is deliberately no WriteTimeout: a
+// full row-cap response to a slow reader is legitimate and must not be cut.
+const (
+	readHeaderTimeout = 5 * time.Second
+	readTimeout       = 30 * time.Second
+	idleTimeout       = 60 * time.Second // longer than a Prometheus scrape interval
+)
+
 // Server holds what the HTTP handlers need and owns the chi router that
 // wires routes to them.
 type Server struct {
@@ -101,6 +109,9 @@ type Server struct {
 	Store  *store.Store
 	Mux    *chi.Mux
 	logger *slog.Logger
+
+	// queryDeadline bounds the database work of one GET request.
+	queryDeadline time.Duration
 
 	// Metrics is where PromoteView and RollbackView record
 	// ViewRolloutPct. NewServer wires it to DefaultMetrics; a test that
@@ -125,11 +136,12 @@ func NewServer(db *sql.DB, logger *slog.Logger) *Server {
 	r := chi.NewRouter()
 
 	s := &Server{
-		DB:      db,
-		Store:   &store.Store{DB: db},
-		Mux:     r,
-		logger:  logger,
-		Metrics: DefaultMetrics,
+		DB:            db,
+		Store:         &store.Store{DB: db},
+		Mux:           r,
+		logger:        logger,
+		Metrics:       DefaultMetrics,
+		queryDeadline: queryTimeout,
 	}
 
 	r.Use(middleware.Logger)
@@ -148,18 +160,52 @@ func NewServer(db *sql.DB, logger *slog.Logger) *Server {
 	// assert against, without wanting its promote/rollback calls to also
 	// start showing up on this route.
 	r.Handle("/metrics", promhttp.HandlerFor(DefaultMetricsRegistry, promhttp.HandlerOpts{}))
-	r.Get("/events", s.ListEvents)
-	r.Get("/events/{as_of_block}", s.ListEventsAsOf)
-	r.Get("/tables/{name}", s.GetTable)
-	r.Get("/reorgs", s.ListReorgs)
-	r.Get("/views", s.ListViews)
+	// The POST routes set their own deadlines in their handlers.
+	r.Group(func(r chi.Router) {
+		r.Use(s.withQueryDeadline)
+		r.Get("/events", s.ListEvents)
+		r.Get("/events/{as_of_block}", s.ListEventsAsOf)
+		r.Get("/tables/{name}", s.GetTable)
+		r.Get("/reorgs", s.ListReorgs)
+		r.Get("/views", s.ListViews)
+		r.Get("/views/{name}/output", s.ListViewOutput)
+	})
 	r.Post("/views", s.RegisterView)
-	r.Get("/views/{name}/output", s.ListViewOutput)
 	r.Post("/views/{name}/promote", s.PromoteView)
 	r.Post("/views/{name}/rollback", s.RollbackView)
 	r.Post("/query", s.RunQuery)
 
+	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+		s.writeError(w, http.StatusNotFound, "not found", nil)
+	})
+	r.MethodNotAllowed(s.methodNotAllowed)
+
 	return s
+}
+
+// methodNotAllowed rebuilds the Allow header, which chi only sets from its own
+// default handler and not from a custom one.
+func (s *Server) methodNotAllowed(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.RawPath // what chi routes on, when set
+	if path == "" {
+		path = r.URL.Path
+	}
+	for _, m := range []string{http.MethodGet, http.MethodPost} {
+		if s.Mux.Match(chi.NewRouteContext(), m, path) {
+			w.Header().Add("Allow", m)
+		}
+	}
+	s.writeError(w, http.StatusMethodNotAllowed, "method not allowed", nil)
+}
+
+// withQueryDeadline cancels a read's database work after s.queryDeadline; the
+// handler then reports the failed query as any other server-side failure.
+func (s *Server) withQueryDeadline(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), s.queryDeadline)
+		defer cancel()
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 // Health is a liveness probe: it reports the process is up and routing
@@ -255,7 +301,8 @@ func (s *Server) SetMetrics(m *metrics.APIMetrics) {
 // Shutdown is called, and Shutdown would return immediately without
 // waiting for anything) or context.Background() unbounded.
 func (s *Server) Serve(ctx context.Context, addr string) error {
-	srv := &http.Server{Addr: addr, Handler: s.Mux}
+	srv := &http.Server{Addr: addr, Handler: s.Mux,
+		ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readTimeout, IdleTimeout: idleTimeout}
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
