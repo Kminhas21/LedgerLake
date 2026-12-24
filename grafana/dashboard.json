@@ -218,7 +218,7 @@
       "id": 5,
       "type": "timeseries",
       "title": "Confidence watermarks (safe / finalized height)",
-      "description": "ledgerlake_confidence_safe_height and ledgerlake_confidence_finalized_height (job=\"indexer\") -- the connected Base node's own \"safe\" and \"finalized\" tags as of the last promotion pass (PROMOTION_INTERVAL, default 1m), not a confirmation-count guess. Both read 0 until the promoter has run at least once. finalized should trail safe by minutes, following L1 finality; rows at or below the finalized line are immutable (migrations/002's CHECK). If safe stops advancing while ingestion lag stays healthy, the node itself has stopped moving its tag -- not an indexer problem. Gaps are left as gaps.",
+      "description": "ledgerlake_confidence_safe_height and ledgerlake_confidence_finalized_height (job=\"indexer\") -- the connected Base node's own \"safe\" and \"finalized\" tags as of the last promotion pass (PROMOTION_INTERVAL, default 1m), not a confirmation-count guess. Both read 0 until the promoter has run at least once. finalized should trail safe by minutes, following L1 finality; rows promoted up to the finalized line are immutable (migrations/002's CHECK). If safe stops advancing while ingestion lag stays healthy, the node itself has stopped moving its tag -- not an indexer problem. Gaps are left as gaps.",
       "datasource": {
         "type": "prometheus",
         "uid": "ledgerlake-prometheus"

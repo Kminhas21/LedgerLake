@@ -193,6 +193,14 @@ no promoting against whichever tag resolved — and a failed pass is logged
 while the loop keeps ticking, because ingestion is the critical path and
 promotion is catch-up work.
 
+A tag says which block the node will not reorg, not that the store holds that
+block. After a restart the stored tip may be a fork that lost while the indexer
+was down, and finalizing it would make the reorg unresolvable. So each tier is
+anchored on a hash: the node's block at the tag, or at the top of the contiguous
+stored run when the store is behind, must be the one stored at that height, and
+promotion reaches down only as far as the parent hashes link. Otherwise that tier
+promotes nothing, logs it, and the next pass tries again.
+
 `store.PromoteConfidence` advances both tables for the same range in one
 transaction, so they can never disagree about a height, and the same
 DML-predicate discipline as `MarkOrphaned` keeps promotion monotonic: a node

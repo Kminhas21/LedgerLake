@@ -182,8 +182,8 @@ type IndexerMetrics struct {
 
 	// ConfidenceFinalizedHeight is the same reading for the node's
 	// "finalized" tag. This is the number that makes the Bronze/Silver/Gold
-	// tier model observable on a dashboard: everything at or below it is
-	// immutable (see migrations/002_confidence_tier.up.sql's CHECK and
+	// tier model observable on a dashboard: once a promotion pass has
+	// matched the store against it, everything at or below it is immutable (see migrations/002_confidence_tier.up.sql's CHECK and
 	// MarkOrphaned's finalized guard), and on Base it should trail
 	// ConfidenceSafeHeight by minutes, following L1 finality. A value of 0
 	// after the promoter has run at least once means the node has never
@@ -247,7 +247,7 @@ func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 		}),
 		ConfidenceFinalizedHeight: f.NewGauge(prometheus.GaugeOpts{
 			Name: "ledgerlake_confidence_finalized_height",
-			Help: "Highest block height named by the connected node's own \"finalized\" tag as of the last confidence promotion pass. Rows at or below this height are immutable.",
+			Help: "Highest block height named by the connected node's own \"finalized\" tag as of the last confidence promotion pass. Rows promoted up to this height are immutable.",
 		}),
 		ConsecutiveFailures: f.NewGauge(prometheus.GaugeOpts{
 			Name: "ledgerlake_ingestor_consecutive_failures",
