@@ -78,10 +78,10 @@ func CurrentStatus(ctx context.Context, tx *sql.Tx, viewName string, version int
 }
 
 // CASStatus writes a new status, rollout percentage, and (optionally) a
-// rollback reason for one view version -- but only if its status is still
-// exactly `from` at the moment the UPDATE actually runs. That
-// `AND status = $6` clause in the WHERE below is the entire
-// compare-and-swap: folding "is this still the row I decided about" into
+// rollback reason for one view version -- but only if its status and rollout
+// percentage are still exactly `from` and `fromPct` at the moment the UPDATE
+// actually runs (status alone misses a promote within one band). Those two
+// predicates in the WHERE below are the entire compare-and-swap: folding "is this still the row I decided about" into
 // the same statement that changes it, rather than checking it with a
 // separate SELECT first, is what makes the write atomic against a
 // concurrent writer under READ COMMITTED. A read-then-write pair that
@@ -93,7 +93,7 @@ func CurrentStatus(ctx context.Context, tx *sql.Tx, viewName string, version int
 // doc comment). CASStatus is built the way that fix landed the first time.
 //
 // It returns (false, nil) -- not an error -- when the compare failed
-// because another writer already changed the row's status: that is a
+// because another writer already changed the row's status or percentage: that is a
 // normal, expected outcome under concurrency (a lost race), not a
 // programming error, and callers (internal/control) need to be able to
 // tell the two apart from an actual write failure. Distinguishing "no
@@ -119,15 +119,15 @@ func CurrentStatus(ctx context.Context, tx *sql.Tx, viewName string, version int
 // not "the moment it specifically reached live". Rollback (here and in
 // registry.go) has never touched it, since a rollback doesn't change how
 // much traffic the version *was* receiving, only what it is now.
-func CASStatus(ctx context.Context, tx *sql.Tx, viewName string, version int, from, to Status, pct int, reason sql.NullString) (bool, error) {
+func CASStatus(ctx context.Context, tx *sql.Tx, viewName string, version int, from, to Status, fromPct, pct int, reason sql.NullString) (bool, error) {
 	res, err := tx.ExecContext(ctx, `
 		UPDATE materialized_views
 		SET status = $1,
 		    rollout_pct = $2,
 		    rollback_reason = COALESCE($3, rollback_reason),
 		    promoted_at = CASE WHEN $1 <> 'rolled_back' THEN now() ELSE promoted_at END
-		WHERE view_name = $4 AND version = $5 AND status = $6
-	`, string(to), pct, reason, viewName, version, string(from))
+		WHERE view_name = $4 AND version = $5 AND status = $6 AND rollout_pct = $7
+	`, string(to), pct, reason, viewName, version, string(from), fromPct)
 	if err != nil {
 		return false, fmt.Errorf("views: apply status %s v%d (%s -> %s): %w", viewName, version, from, to, err)
 	}
