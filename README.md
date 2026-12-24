@@ -221,8 +221,8 @@ check and the write is structurally excluded rather than merely unlikely to be
 hit, and it re-counts afterwards and aborts if anything changed, because being
 silently *skipped* is not the same as being handled. This replaced a
 check-then-act version proven racy under `READ COMMITTED`. View rollout uses
-the same shape one layer up: read the status, decide legality, then `UPDATE
-... WHERE status = <what was read>`, with zero rows matched reported as
+the same shape one layer up: read status and percentage, decide legality, then
+`UPDATE ... WHERE status = <read> AND rollout_pct = <read>`, with zero rows matched reported as
 `ErrLostRace` rather than clobbered.
 
 What is *not* here: multi-writer version-conflict detection on the commit
