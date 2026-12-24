@@ -120,7 +120,8 @@ func PromotionTop(ctx context.Context, tx *sql.Tx) (uint64, error) {
 //
 // # Only canonical rows
 //
-// swap_events additionally requires status = 'canonical'. An orphaned row
+// swap_events additionally requires the row to belong to the block stored at its
+// height, and status = 'canonical'. An orphaned row
 // lost its fork; finalizing it would make it permanently immune to the
 // cleanup its own status already marks it eligible for, which is exactly
 // the outcome the finalized-immutability guards elsewhere in this package
@@ -155,6 +156,9 @@ func PromoteConfidence(ctx context.Context, tx *sql.Tx, safe, finalized Anchor) 
 	}
 	r.SafeAnchored = ok
 
+	// The range on b keeps this from reading all of blocks.
+	const ofStoredBlock = ` AND EXISTS (SELECT 1 FROM blocks b WHERE b.block_number BETWEEN $1 AND $2
+		AND b.block_number = swap_events.block_number AND b.block_hash = swap_events.block_hash)`
 	const anchored = ` AND EXISTS (SELECT 1 FROM blocks a WHERE a.block_number = $2 AND a.block_hash = $3)`
 	for _, u := range []struct {
 		name     string
@@ -169,13 +173,13 @@ func PromoteConfidence(ctx context.Context, tx *sql.Tx, safe, finalized Anchor) 
 			SET confidence = 'finalized'
 			WHERE block_number BETWEEN $1 AND $2
 			  AND status = 'canonical'
-			  AND confidence <> 'finalized'`},
+			  AND confidence <> 'finalized'` + ofStoredBlock},
 		{"swap_events -> safe", r.SafeAnchored, safeFrom, safe, &r.SwapEventsPromotedToSafe, `
 			UPDATE swap_events
 			SET confidence = 'safe'
 			WHERE block_number BETWEEN $1 AND $2
 			  AND status = 'canonical'
-			  AND confidence NOT IN ('safe', 'finalized')`},
+			  AND confidence NOT IN ('safe', 'finalized')` + ofStoredBlock},
 		{"blocks -> finalized", r.FinalizedAnchored, finalizedFrom, finalized, &r.BlocksPromotedToFinalized, `
 			UPDATE blocks
 			SET confidence = 'finalized'

@@ -292,3 +292,25 @@ func TestPromotionTop(t *testing.T) {
 		})
 	}
 }
+
+// The anchor vouches for blocks rows, so a swap row counts as proven only when
+// it belongs to the block stored at its height.
+func TestPromoteConfidence_SwapRowOfAnotherBlockIsNotPromoted(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedChain(t, s, 1, 3)
+	stray := newTestSwapEvent(2, 1)
+	stray.BlockHash = "0xother"
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, _, err := AppendSwapEvent(ctx, tx, stray); err != nil {
+			return err
+		}
+		_, err := PromoteConfidence(ctx, tx, anchorAt(3), anchorAt(2))
+		return err
+	}))
+
+	var got string
+	require.NoError(t, s.DB.QueryRowContext(ctx,
+		"SELECT string_agg(block_hash || '=' || confidence, ' ' ORDER BY block_number, log_index) FROM swap_events").Scan(&got))
+	assert.Equal(t, "0xblock1=finalized 0xblock2=finalized 0xother=unsafe 0xblock3=safe", got)
+}
