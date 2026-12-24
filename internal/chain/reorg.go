@@ -18,7 +18,8 @@ import (
 //   - ErrNoCommonAncestor is *fatal for this reorg*. A reorg was detected
 //     but no common ancestor could be verified — the fork is deeper than
 //     the tracked window, or recorded history has a hole below the fork
-//     point. Nothing may be orphaned on the strength of a guess.
+//     point. Nothing may be orphaned on the strength of a guess. A hole can
+//     still be refilled or discarded, so Pipeline halts only without one.
 //   - ErrFetchBlock is *fatal and probably transient*. Asking the chain
 //     for a block on the new fork failed, or the answer failed its
 //     provenance checks. Retrying may work; acting on it must not.
@@ -136,6 +137,18 @@ func (r *ReorgDetector) RecordBlock(b *Block) {
 
 // reset empties the ring.
 func (r *ReorgDetector) reset() { clear(r.knownBlocks) }
+
+// hasHole reports whether a height below the ring's highest entry is missing
+// while a lower one is present.
+func (r *ReorgDetector) hasHole() bool {
+	tip, _ := r.currentTip()
+	for n := range r.knownBlocks {
+		if _, ok := r.knownBlocks[n+1]; !ok && n != tip {
+			return true
+		}
+	}
+	return false
+}
 
 // currentTip returns the highest block height currently held in the ring
 // and true, or (0, false) if the ring is empty.

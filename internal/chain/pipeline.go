@@ -223,11 +223,17 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 			p.logger.Warn("chain continuity unverified; continuing",
 				"block", b.Number, "err", err)
 		case errors.Is(err, ErrNoCommonAncestor):
-			// The fork is deeper than the detector's lookback window, or
-			// recorded history has a hole below the fork point. Either way
-			// there is no proven divergence point, and orphaning a guessed
-			// range would corrupt the index in a way nothing downstream
-			// could detect. Stop and alert.
+			// A hole still being refilled stops the walk however shallow
+			// the fork is, and nothing was recorded, so ask again. Recovery
+			// removes the hole, so a fork that really is too deep ends up
+			// below.
+			if p.detector.hasHole() {
+				return p.reject(ctx, b, fmt.Errorf("chain: pipeline: reorg check for block %d: %w", b.Number, err))
+			}
+			// The fork is deeper than the detector's lookback window. There
+			// is no proven divergence point, and orphaning a guessed range
+			// would corrupt the index in a way nothing downstream could
+			// detect. Stop and alert.
 			return p.halt(fmt.Errorf("unrecoverable reorg at block %d: %w", b.Number, err))
 		default:
 			// ErrFetchBlock and anything else: the detector rejected the
