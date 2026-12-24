@@ -215,11 +215,18 @@ type IndexerMetrics struct {
 // wired to internal/chain.DefaultMetricsRegistry.
 func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 	f := promauto.With(reg)
+	reorgs := f.NewCounterVec(prometheus.CounterOpts{
+		Name: "ledgerlake_reorgs_detected_total",
+		Help: "Total number of chain reorganizations this indexer has detected and resolved, by depth_bucket.",
+	}, []string{"depth_bucket"})
+	// Every bucket exists at 0 from startup: a series born at the first reorg
+	// has no earlier sample, so increase() would never show that reorg.
+	for _, b := range depthBucketBounds {
+		reorgs.WithLabelValues(DepthBucket(b.upTo))
+	}
+	reorgs.WithLabelValues(DepthBucket(depthBucketBounds[len(depthBucketBounds)-1].upTo + 1))
 	return &IndexerMetrics{
-		ReorgsDetected: f.NewCounterVec(prometheus.CounterOpts{
-			Name: "ledgerlake_reorgs_detected_total",
-			Help: "Total number of chain reorganizations this indexer has detected and resolved, by depth_bucket.",
-		}, []string{"depth_bucket"}),
+		ReorgsDetected: reorgs,
 		RowsOrphaned: f.NewCounter(prometheus.CounterOpts{
 			Name: "ledgerlake_rows_orphaned_total",
 			Help: "Total number of swap_events rows marked orphaned by a resolved chain reorganization.",
