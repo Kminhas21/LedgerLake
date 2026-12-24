@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"miniedge/blockchain/internal/metrics"
@@ -114,6 +115,13 @@ type Ingestor struct {
 	rewindTarget uint64
 	hasRewind    bool
 
+	// newestHead and lagCursor are the two ends of IngestionLag. They have
+	// their own lock because receiveHeads learns of new heads while
+	// processBlock is still busy with older ones.
+	lagMu      sync.Mutex
+	newestHead uint64
+	lagCursor  uint64
+
 	// metrics is where IngestionLag and ConsecutiveFailures are set as new
 	// heads arrive (see processBlock). Nil until a caller sets it with
 	// SetMetrics; every write through it is guarded by a nil check, so an
@@ -179,6 +187,7 @@ func NewIngestor(client RPCClient, sink EventSink, poolAddr string, logger *slog
 func (i *Ingestor) RewindTo(n uint64) {
 	if !i.hasRewind || n < i.rewindTarget {
 		i.rewindTarget, i.hasRewind = n, true
+		i.noteCursor()
 	}
 }
 
@@ -200,11 +209,41 @@ func (i *Ingestor) RewindTo(n uint64) {
 func (i *Ingestor) SeedCursor(n uint64) {
 	i.lastBlock = n
 	i.hasRewind = false
+	i.noteCursor()
+}
+
+// noteHead records a received head. The highest one counts, so a repeated or
+// late head cannot hide a backlog.
+func (i *Ingestor) noteHead(n uint64) {
+	i.lagMu.Lock()
+	defer i.lagMu.Unlock()
+	i.newestHead = max(i.newestHead, n)
+	i.setLag()
+}
+
+// noteCursor records how far ingestion has got, counting a pending rewind as
+// already applied. Only the processing goroutine may call it.
+func (i *Ingestor) noteCursor() {
+	cursor := i.lastBlock
+	if i.hasRewind {
+		cursor = min(cursor, i.rewindTarget)
+	}
+	i.lagMu.Lock()
+	defer i.lagMu.Unlock()
+	i.lagCursor = cursor
+	i.setLag()
+}
+
+// setLag updates the gauge. The caller holds lagMu.
+func (i *Ingestor) setLag() {
+	if i.metrics != nil {
+		i.metrics.IngestionLag.Set(float64(ingestionLag(i.lagCursor, i.newestHead)))
+	}
 }
 
 // SetMetrics wires m into the ingestor so IngestionLag reflects how many
-// blocks are still pending *behind* each arriving head — the backlog
-// between the cursor and the head, not anything in front of it. See
+// blocks are still pending between the cursor and the newest head received,
+// updated as heads arrive and as blocks are ingested. See
 // ingestionLag below for the exact boundary and why head itself is
 // excluded; that comment is authoritative. cmd/indexer's
 // main() calls this once, with chain.DefaultMetrics; a test that wants to
@@ -215,11 +254,11 @@ func (i *Ingestor) SetMetrics(m *metrics.IndexerMetrics) {
 }
 
 // ingestionLag reports how many blocks are strictly pending between the
-// ingestor's cursor (last) and an arriving head, not counting head itself,
-// before this call starts backfilling toward it.
+// ingestor's cursor (last) and the newest head received, not counting that
+// head itself.
 //
-// head itself is deliberately excluded from the count. head is the block
-// this very call is about to process, not backlog sitting in front of it —
+// head itself is deliberately excluded from the count. It is the block that is
+// due next when nothing is behind, not backlog sitting in front of it —
 // and excluding it is what makes 0 the reading an ordinary, healthy head
 // produces: on Base's normal single-block cadence, head is exactly
 // last+1, which has no blocks strictly between them. Counting head as lag
@@ -358,7 +397,8 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 // heads that stopped. The returned channel closes when in does; stop ends the
 // forwarding and returns once it has ended.
 //
-// shortcut: the queue is unbounded, cap it if a backfill can outlast days of heads.
+// shortcut: the queue is unbounded (about 250 bytes a head, roughly 10MB a day
+// at one head every two seconds), cap it if a backfill can outlast days of heads.
 func (i *Ingestor) receiveHeads(in <-chan *Block) (heads <-chan *Block, stop func()) {
 	out, quit := make(chan *Block), make(chan struct{})
 	go func() {
@@ -382,6 +422,7 @@ func (i *Ingestor) receiveHeads(in <-chan *Block) (heads <-chan *Block, stop fun
 				if i.metrics != nil {
 					i.metrics.LastHeadTimestamp.SetToCurrentTime()
 				}
+				i.noteHead(b.Number)
 				queue = append(queue, b)
 			}
 		}
@@ -454,15 +495,7 @@ func (i *Ingestor) processBlock(ctx context.Context, b *Block) (err error) {
 		}
 	}()
 
-	// Recorded before anything else in this call touches i.lastBlock: b is
-	// the most recently received chain head (see IngestionLag's doc comment
-	// in internal/metrics), and i.lastBlock here is the cursor's value
-	// exactly as it stood before this call started doing anything about the
-	// gap between them — which is the question IngestionLag exists to
-	// answer, not "how far behind was the cursor after this call caught up".
-	if i.metrics != nil {
-		i.metrics.IngestionLag.Set(float64(ingestionLag(i.lastBlock, b.Number)))
-	}
+	i.noteHead(b.Number) // receiveHeads already has; direct callers have not
 
 	// Take the pending rewind now rather than clearing it at the end.
 	//
@@ -576,5 +609,6 @@ func (i *Ingestor) dispatchBlock(ctx context.Context, b *Block) error {
 	}
 
 	i.lastBlock = b.Number
+	i.noteCursor()
 	return nil
 }
