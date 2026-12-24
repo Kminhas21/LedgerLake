@@ -69,6 +69,8 @@ type swapRow struct {
 	confidence string // 'unsafe' | 'safe' | 'finalized'
 	status     string // 'canonical' | 'orphaned'
 	ts         time.Time
+	blockHash  string
+	parentHash string
 }
 
 var seedEpoch = time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -100,6 +102,13 @@ func insertSwap(t *testing.T, db *sql.DB, r swapRow) {
 		r.ts = seedEpoch.Add(time.Duration(r.block) * time.Second)
 	}
 
+	if r.blockHash == "" {
+		r.blockHash = fmt.Sprintf("0xblock%d-%s", r.block, r.status)
+	}
+	if r.parentHash == "" {
+		r.parentHash = fmt.Sprintf("0xblock%d", r.block-1)
+	}
+
 	_, err := db.ExecContext(context.Background(), `
 		INSERT INTO swap_events
 		  (block_number, block_hash, parent_hash, log_index, tx_hash, pool_address,
@@ -109,7 +118,7 @@ func insertSwap(t *testing.T, db *sql.DB, r swapRow) {
 		        '79228162514264337593543950336'::numeric, $10, '1000'::numeric,
 		        $11, $12, $13)
 	`,
-		r.block, fmt.Sprintf("0xblock%d-%s", r.block, r.status), fmt.Sprintf("0xblock%d", r.block-1),
+		r.block, r.blockHash, r.parentHash,
 		r.logIndex, r.txHash, r.pool, r.sender, r.amount0, r.amount1, r.tick,
 		r.ts, r.confidence, r.status)
 	require.NoError(t, err)
@@ -828,11 +837,17 @@ func TestExecute_HexFiltersIgnoreCase(t *testing.T) {
 		pool   = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
 		sender = "0xE592427A0AEce92De3Edee1F18E0157C05861564"
 		txHash = "0xab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+		block  = "0xcd56ef7890abcd56ef7890abcd56ef7890abcd56ef7890abcd56ef7890abcd56"
+		parent = "0xef90abcd12ef90abcd12ef90abcd12ef90abcd12ef90abcd12ef90abcd12ef90"
 	)
-	insertSwap(t, db, swapRow{block: 1, pool: pool, sender: sender, txHash: txHash})
+	insertSwap(t, db, swapRow{block: 1, pool: pool, sender: sender, txHash: txHash,
+		blockHash: block, parentHash: parent})
 	insertSwap(t, db, swapRow{block: 2})
 
-	for column, stored := range map[string]string{"pool_address": pool, "sender": sender, "tx_hash": txHash} {
+	for column, stored := range map[string]string{
+		"pool_address": pool, "sender": sender, "tx_hash": txHash,
+		"block_hash": block, "parent_hash": parent,
+	} {
 		upper := "0x" + strings.ToUpper(stored[2:])
 		for _, value := range []string{stored, strings.ToLower(stored), upper, strings.ToUpper(stored)} {
 			for op, want := range map[string]string{"=": "1", "!=": "2"} {
