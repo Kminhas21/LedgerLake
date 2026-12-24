@@ -2181,3 +2181,80 @@ func assertConvergedFork(t *testing.T, ctx context.Context, s *store.Store, want
 	assert.Equal(t, wantRollbacks, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
 		"every rollback that happened must have exactly one version row describing it")
 }
+
+// -----------------------------------------------------------------------
+// A second reorg while the first one's heights are still being refilled
+// -----------------------------------------------------------------------
+
+// headFeed drives an Indexer with heads the way live Base delivers them, five a
+// second, on a clock the test owns.
+type headFeed struct {
+	ix  *Indexer
+	now time.Time
+}
+
+func newHeadFeed(t *testing.T, ix *Indexer) *headFeed {
+	t.Helper()
+	f := &headFeed{ix: ix, now: time.Unix(1800000000, 0)}
+	old := nowFunc
+	nowFunc = func() time.Time { return f.now }
+	t.Cleanup(func() { nowFunc = old })
+	return f
+}
+
+func (f *headFeed) send(b *Block) error {
+	f.now = f.now.Add(200 * time.Millisecond)
+	return f.ix.Ingestor.processBlock(context.Background(), b)
+}
+
+// chainOf builds the blocks from..to of one fork on top of parentHash.
+func chainOf(build func(uint64, string) *Block, from, to uint64, parentHash string) []*Block {
+	var out []*Block
+	for n := from; n <= to; n++ {
+		b := build(n, parentHash)
+		out, parentHash = append(out, b), b.Hash
+	}
+	return out
+}
+
+// assertConvergedOn checks that the store holds exactly 1..tip, linked, ending
+// in fork, with one canonical swap per height and a commit log that replays to
+// that count.
+func assertConvergedOn(t *testing.T, s *store.Store, fork []*Block) {
+	t.Helper()
+	tip := int(fork[len(fork)-1].Number)
+	assert.Equal(t, tip, countRows(t, s, "SELECT count(*) FROM blocks WHERE block_number BETWEEN 1 AND $1", tip))
+	assert.Equal(t, tip, countRows(t, s, "SELECT count(*) FROM blocks"))
+	assert.Equal(t, 0, nonLinkingPairs(t, s))
+	for _, b := range fork {
+		assert.Equal(t, b.Hash, blockHashAt(t, s, b.Number), "height %d", b.Number)
+		assert.Equal(t, "canonical", swapStatusFor(t, s, b.Hash), "height %d", b.Number)
+	}
+	assert.Equal(t, tip, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'canonical'"))
+	_, replayed := replayCommitLog(t, s)
+	assert.Equal(t, tip, replayed, "the commit log must replay to the canonical count")
+}
+
+// The first reorg leaves 1,2,3,_,5b. The chain then moves to a third fork before
+// height 4 is refilled, so every honest answer for 4 contradicts 5b.
+func TestIndexer_SecondReorgBeforeTheRefillConvergesWithoutARestart(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	client := newFakeRPCClient()
+	ix := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, ix, client, 5)
+	feed := newHeadFeed(t, ix)
+
+	forkB := chainOf(forkBlock, 4, 5, canonicalHash(3))
+	serveFork(client, fetcher, forkB...)
+	require.NoError(t, feed.send(forkB[1]))
+
+	forkC := chainOf(altForkBlock, 4, 100, canonicalHash(3))
+	serveFork(client, fetcher, forkC...)
+	require.ErrorIs(t, feed.send(forkC[2]), ErrStaleBlock)
+	for _, b := range forkC[3:] {
+		_ = feed.send(b)
+	}
+
+	require.NoError(t, ix.Pipeline.Halted())
+	assertConvergedOn(t, s, forkC)
+}

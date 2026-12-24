@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/common"
@@ -23,6 +24,15 @@ import (
 // indexer has stopped and needs a human" with errors.Is instead of by
 // inspecting message text.
 var ErrPipelineHalted = errors.New("chain: pipeline halted")
+
+// A height whose block keeps contradicting recorded history is recovered only
+// after this many rejections spread over at least this long. Live heads arrive
+// about five a second, so the count alone would run out within a second, while a
+// node can lag behind a reorg for a few.
+const (
+	recoverAfterRejections = 3
+	recoverAfter           = 10 * time.Second
+)
 
 // Pipeline is the production EventSink: it is what finally ties the
 // ingestor's stream of blocks and Swap logs to the reorg detector and to
@@ -60,6 +70,16 @@ type Pipeline struct {
 	// same "instrumentation is optional, correctness never depends on it"
 	// contract Ingestor.metrics follows.
 	metrics *metrics.IndexerMetrics
+
+	// onRecover is told the new resume point after recover has discarded
+	// history. NewIndexer sets it to rewind the ingestor.
+	onRecover func(resumeAt uint64)
+
+	// rejectedHeight has been rejected rejections times in a row, the first
+	// at rejectedSince. Only the ingestor's goroutine touches these.
+	rejectedHeight uint64
+	rejections     int
+	rejectedSince  time.Time
 
 	// mu guards everything below it. The ingestor drives a single head
 	// loop today, but the halt state is also read by whatever supervises
@@ -187,7 +207,7 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 	// as canonical again. This check records nothing, so a rejection is
 	// retryable: the next head asks the node again.
 	if err := p.detector.CheckDescendant(b); err != nil {
-		return fmt.Errorf("chain: pipeline: block %d: %w", b.Number, err)
+		return p.reject(ctx, b, fmt.Errorf("chain: pipeline: block %d: %w", b.Number, err))
 	}
 
 	ev, err := p.detector.CheckAncestor(ctx, b)
@@ -216,6 +236,10 @@ func (p *Pipeline) OnBlock(ctx context.Context, b *Block, logs []Log) error {
 			// the same answer, which makes this a retry, not a stop.
 			return fmt.Errorf("chain: pipeline: reorg check for block %d: %w", b.Number, err)
 		}
+	}
+
+	if b.Number == p.rejectedHeight {
+		p.rejections = 0
 	}
 
 	// From here until the transaction commits, a non-nil ev is a fact that
@@ -407,6 +431,41 @@ func (p *Pipeline) failWithReorgInFlight(ev *ReorgEvent, cause error) error {
 		ev.NewTip, ev.CommonAncestor, ev.Depth, cause))
 }
 
+// reject returns cause for a block that contradicts the blocks recorded above a
+// hole, and recovers once the same height has been rejected for long enough.
+//
+// Either the node is lagging, and asking again on the next head is enough, or
+// the chain reorganized again before the hole was refilled, and the recorded
+// blocks above it are the wrong ones: then every correct answer is rejected
+// too, forever. Nothing in the block tells the two apart, so time does.
+//
+// Recovery is Resume, exactly what a restart would run. It is safe when the
+// guess was wrong: the discarded blocks are fetched again and their swap rows
+// restored, and a losing block accepted meanwhile is replaced through the
+// ordinary reorg path once the node catches up. The block itself is still
+// refused, so the next head fetches from the new resume point.
+func (p *Pipeline) reject(ctx context.Context, b *Block, cause error) error {
+	if p.rejections == 0 || p.rejectedHeight != b.Number {
+		p.rejectedHeight, p.rejections, p.rejectedSince = b.Number, 0, nowFunc()
+	}
+	p.rejections++
+	if p.rejections < recoverAfterRejections || nowFunc().Sub(p.rejectedSince) < recoverAfter {
+		return cause
+	}
+
+	p.logger.Warn("recorded history keeps contradicting the node; recovering from the store",
+		"block", b.Number, "rejections", p.rejections, "err", cause)
+	resumeAt, _, err := p.Resume(ctx)
+	if err != nil {
+		return fmt.Errorf("chain: pipeline: recover at block %d: %w", b.Number, err)
+	}
+	p.rejections = 0
+	if p.onRecover != nil {
+		p.onRecover(resumeAt)
+	}
+	return cause
+}
+
 // decodeSwapLogs decodes every Swap log in a block, skipping logs that
 // are not Swap events and failing on any that claims to be one but
 // cannot be decoded.
@@ -438,10 +497,11 @@ func (p *Pipeline) OnReorg(ctx context.Context, ev ReorgEvent) error {
 	return nil
 }
 
-// Resume reports the height ingestion should continue *after*, reseeds the
-// detector's in-memory ring from recorded history, and returns
+// Resume reports the height ingestion should continue *after*, replaces the
+// detector's in-memory ring with recorded history, and returns
 // (0, "", nil) on a first-ever start. Callers pass the returned height to
-// Ingestor.SeedCursor.
+// Ingestor.SeedCursor. It runs at startup, and again in process when the
+// recorded blocks above a hole turn out to be wrong (see reject).
 //
 // This is the recovery path, and everything it needs comes from the store,
 // because the store is the only thing that survives a crash. The detector's
@@ -576,6 +636,8 @@ func (p *Pipeline) Resume(ctx context.Context) (uint64, string, error) {
 		}
 		return 0, "", fmt.Errorf("chain: pipeline: resume: %w", err)
 	}
+	// Whatever the ring held above the resume point has just been discarded.
+	p.detector.reset()
 	if hash == "" {
 		p.logger.Info("no recorded chain history; starting from the first head seen")
 		return 0, "", nil

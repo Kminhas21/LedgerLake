@@ -52,6 +52,8 @@ func NewIndexer(s *store.Store, client RPCClient, fetcher BlockFetcher, poolAddr
 	pipeline.WatchReorgs(func(ev ReorgEvent) {
 		ingestor.RewindTo(ev.CommonAncestor)
 	})
+	// Recovery discards everything above the resume point, for the same reason.
+	pipeline.onRecover = ingestor.RewindTo
 
 	return &Indexer{Ingestor: ingestor, Pipeline: pipeline, store: s, logger: logger}
 }

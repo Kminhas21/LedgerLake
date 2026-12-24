@@ -134,6 +134,9 @@ func (r *ReorgDetector) RecordBlock(b *Block) {
 	}
 }
 
+// reset empties the ring.
+func (r *ReorgDetector) reset() { clear(r.knownBlocks) }
+
 // currentTip returns the highest block height currently held in the ring
 // and true, or (0, false) if the ring is empty.
 func (r *ReorgDetector) currentTip() (uint64, bool) {
@@ -178,9 +181,10 @@ func (r *ReorgDetector) currentTip() (uint64, bool) {
 //     and consumes nothing, so the caller may safely retry: a lagging peer
 //     that catches up answers correctly next time. It cannot distinguish a
 //     stale answer from the chain genuinely reorging back onto a fork we
-//     abandoned, because a backfilled block carries no evidence either way
-//     — but rejecting is right in both cases, and a restart resolves the
-//     second one (Resume discards the contradicting row).
+//     abandoned, or onto a third fork, because a backfilled block carries no
+//     evidence either way — but rejecting is right in both cases. When the
+//     same height keeps being rejected, the recorded block above it is what
+//     is wrong, and Pipeline.reject discards it.
 func (r *ReorgDetector) CheckDescendant(b *Block) error {
 	if b == nil {
 		return nil
