@@ -56,12 +56,12 @@ two Go processes on the same tiny instance). Requiring an external DSN
 punts every one of those to the operator, who actually knows the answer for
 their cluster, instead of this repo guessing.
 
-In practice, on the Oracle-free-tier-class single-node setup this was
-sketched against: run Postgres directly on the host (as `docker-compose.yml`
-already does for local dev) and point `DATABASE_URL` at
-`postgres://…@host.k3s.internal:5432/…` or your node's actual reachable
-address — k3s does not need Postgres to be *in* the cluster for these
-manifests to work, only *reachable from* it.
+In practice, k3s needs its own Postgres that pods can reach: a managed
+instance, or one installed on the node and listening on an address the pod
+network can use. The Postgres in `docker-compose.yml` will not do, because it
+is published on the node's loopback (`127.0.0.1`) only. k3s does not need
+Postgres to be *in* the cluster for these manifests to work, only *reachable
+from* it.
 
 ## Deploy order
 
