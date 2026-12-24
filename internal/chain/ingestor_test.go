@@ -37,6 +37,7 @@ type fakeRPCClient struct {
 	blocksByNumber map[uint64]*Block
 	logsByBlock    map[uint64][]Log
 	logsErr        error
+	strayLogs      []Log // returned for any hash, like a confused backend
 }
 
 func newFakeRPCClient() *fakeRPCClient {
@@ -76,7 +77,7 @@ func (f *fakeRPCClient) Logs(ctx context.Context, blockHash, addr string) ([]Log
 	if f.logsErr != nil {
 		return nil, f.logsErr
 	}
-	var out []Log
+	out := append([]Log(nil), f.strayLogs...)
 	for _, logs := range f.logsByBlock {
 		for _, l := range logs {
 			if l.BlockHash == blockHash {
@@ -973,5 +974,37 @@ func TestIngestor_Run_ReconnectsOnSubscriptionError(t *testing.T) {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("Run did not return after context cancel")
+	}
+}
+
+// A log that is not this block's (or that the node has dropped) must not reach
+// the sink, and must leave the height pending for the next head.
+func TestIngestor_RejectsForeignAndRemovedLogs(t *testing.T) {
+	for name, stray := range map[string]Log{
+		"other block": {BlockNumber: 11, BlockHash: "0xb11-other"},
+		"removed":     {BlockNumber: 11, BlockHash: "0xb11", Removed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newFakeRPCClient()
+			sink := &fakeSink{}
+			ing := NewIngestor(client, sink, "0xpool", testLogger())
+			ing.SeedCursor(10)
+			b11 := &Block{Number: 11, Hash: "0xb11", ParentHash: "0xb10"}
+			client.addBlock(b11)
+			client.strayLogs = []Log{stray}
+
+			err := ing.processBlock(context.Background(), b11)
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, ErrPipelineHalted)
+			blocks, logs, _ := sink.snapshot()
+			assert.Empty(t, blocks)
+			assert.Empty(t, logs)
+
+			client.strayLogs = nil
+			require.NoError(t, ing.processBlock(context.Background(), &Block{Number: 12, Hash: "0xb12", ParentHash: "0xb11"}))
+			blocks, _, _ = sink.snapshot()
+			require.Len(t, blocks, 2, "the cursor must not have advanced past 11")
+			assert.Equal(t, uint64(11), blocks[0].Number)
+		})
 	}
 }

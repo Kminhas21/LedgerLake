@@ -57,6 +57,7 @@ type Log struct {
 	Address     string
 	Topics      [4]string
 	Data        []byte
+	Removed     bool // the node reports the log as dropped by a reorg
 }
 
 // Client talks to a Base node over two transports:
@@ -440,5 +441,6 @@ func convertLog(l types.Log) Log {
 		Address:     l.Address.Hex(),
 		Topics:      topics,
 		Data:        l.Data,
+		Removed:     l.Removed,
 	}
 }

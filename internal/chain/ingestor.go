@@ -499,6 +499,14 @@ func (i *Ingestor) dispatchBlock(ctx context.Context, b *Block) error {
 	if err != nil {
 		return fmt.Errorf("getLogs %d: %w", b.Number, err)
 	}
+	// Checked here so nothing downstream ever sees a log that is not this
+	// block's. An ordinary error: the cursor stays and the next head retries.
+	for _, l := range logs {
+		if l.BlockHash != b.Hash || l.Removed {
+			return fmt.Errorf("getLogs %d: log %d of block %s (removed=%t) does not belong to block %s",
+				b.Number, l.LogIndex, l.BlockHash, l.Removed, b.Hash)
+		}
+	}
 
 	if err := i.sink.OnBlock(ctx, b, logs); err != nil {
 		return fmt.Errorf("sink OnBlock %d: %w", b.Number, err)
