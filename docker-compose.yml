@@ -38,7 +38,7 @@ services:
       POSTGRES_USER: ledger
       POSTGRES_PASSWORD: ledger
       POSTGRES_DB: ledger
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     # "The container is running" and "Postgres is accepting connections"
     # are different moments -- initdb runs first. Without this healthcheck
