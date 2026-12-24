@@ -28,7 +28,7 @@
 # runtime would not, and would fail every RPC call with a TLS verification
 # error that looks nothing like a missing-certificate problem.
 
-FROM golang:1.26-alpine AS builder
+FROM golang:1.26.12-alpine AS builder
 WORKDIR /src
 
 # Dependency layer cached separately from source: editing a .go file below

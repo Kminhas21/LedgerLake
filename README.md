@@ -342,7 +342,7 @@ the honest answer is Prometheus yes, Grafana never.
 
 ## Running it locally
 
-Go 1.26.5+, Docker, and a Base mainnet RPC key.
+Go 1.26.12+, Docker, and a Base mainnet RPC key.
 
 ```bash
 cp .env.example .env      # then fill in BASE_WS_URL / BASE_HTTP_URL
