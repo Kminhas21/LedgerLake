@@ -63,7 +63,8 @@ DATABASE_URL="${caller_database_url:-${DATABASE_URL:-}}"
 # docker-compose.yml pins the postgres service to container_name
 # ledgerlake-postgres, which is *also* the name of this project's real,
 # already-existing dev database on any machine that's run this project
-# before -- the one every test in this repo talks to, holding real data.
+# before -- the one holding real indexed data, next to the separate
+# ledger_test database the test suite uses.
 # If that container is already running (the common case after the first
 # run) and this script still asked compose to bring up "postgres", compose
 # would try to *create* a second container with the exact same name and
