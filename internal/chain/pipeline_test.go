@@ -795,7 +795,7 @@ func TestPipeline_ReorgWriteFailureDoesNotIncrementMetrics(t *testing.T) {
 	// back transaction must leave both collectors exactly where they
 	// started, across every depth_bucket a reorg of this depth could have
 	// landed in, not just the one it would have used.
-	for _, bucket := range []string{"0", "1", "2-5", "6-20", "21-64", "65+"} {
+	for _, bucket := range []string{"0", "1", "2-5", "6-20", "21-64", "65-640", "641+"} {
 		assert.Equalf(t, float64(0), testutil.ToFloat64(m.ReorgsDetected.WithLabelValues(bucket)),
 			"depth_bucket=%q must still read zero after a reorg whose transaction rolled back", bucket)
 	}
@@ -917,7 +917,7 @@ func TestPipeline_ReorgWriteFailureAfterAWriteHaltsCleanly(t *testing.T) {
 	// was counted -- the same after-commit placement
 	// TestPipeline_ReorgWriteFailureDoesNotIncrementMetrics proves against a
 	// pre-write failure, now proven against a post-write one too.
-	for _, bucket := range []string{"0", "1", "2-5", "6-20", "21-64", "65+"} {
+	for _, bucket := range []string{"0", "1", "2-5", "6-20", "21-64", "65-640", "641+"} {
 		assert.Equalf(t, float64(0), testutil.ToFloat64(m.ReorgsDetected.WithLabelValues(bucket)),
 			"depth_bucket=%q must read zero: a rollback whose write genuinely started but did not commit must never be counted", bucket)
 	}
