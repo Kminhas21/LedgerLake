@@ -23,6 +23,11 @@ type PromotionResult struct {
 	// the block stored at its height. False means the tier promoted nothing.
 	SafeAnchored      bool
 	FinalizedAnchored bool
+
+	// StoppedAbove is the height promotion could not pass although blocks
+	// below it still await finalization, because no stored block there has the
+	// hash its parent_hash names. 0 when nothing was left behind.
+	StoppedAbove uint64
 }
 
 // Anchor names one block on the node's chain. A height alone cannot stand for
@@ -145,16 +150,22 @@ func PromotionTop(ctx context.Context, tx *sql.Tx) (uint64, error) {
 func PromoteConfidence(ctx context.Context, tx *sql.Tx, safe, finalized Anchor) (PromotionResult, error) {
 	var r PromotionResult
 
-	finalizedFrom, ok, err := linkedFrom(ctx, tx, finalized)
+	finalizedFrom, ok, stuck, err := linkedFrom(ctx, tx, finalized)
 	if err != nil {
 		return r, err
 	}
 	r.FinalizedAnchored = ok
-	safeFrom, ok, err := linkedFrom(ctx, tx, safe)
+	if stuck {
+		r.StoppedAbove = finalizedFrom
+	}
+	safeFrom, ok, stuck, err := linkedFrom(ctx, tx, safe)
 	if err != nil {
 		return r, err
 	}
 	r.SafeAnchored = ok
+	if stuck {
+		r.StoppedAbove = safeFrom
+	}
 
 	// The range on b keeps this from reading all of blocks.
 	const ofStoredBlock = ` AND EXISTS (SELECT 1 FROM blocks b WHERE b.block_number BETWEEN $1 AND $2
@@ -216,29 +227,33 @@ func PromoteConfidence(ctx context.Context, tx *sql.Tx, safe, finalized Anchor) 
 	return r, nil
 }
 
-// linkedFrom returns the lowest height connected to a by parent hashes, or
-// false when a is not the block stored at its height. It walks no further down
-// than the lowest height still awaiting finalization.
-func linkedFrom(ctx context.Context, tx *sql.Tx, a Anchor) (uint64, bool, error) {
-	var from sql.NullInt64
-	err := tx.QueryRowContext(ctx, `
+// linkedFrom returns the lowest height connected to a by parent hashes, walking
+// down no further than the first finalized block: an earlier pass already took
+// everything that links below it. Stopping there also keeps the walk short if a
+// link is ever broken for good. ok is false when a is not the block stored at its
+// height; stuck reports that blocks below from still await finalization.
+func linkedFrom(ctx context.Context, tx *sql.Tx, a Anchor) (from uint64, ok, stuck bool, err error) {
+	var low sql.NullInt64
+	err = tx.QueryRowContext(ctx, `
 		WITH RECURSIVE walk AS (
-			SELECT block_number, parent_hash
+			SELECT block_number, parent_hash, confidence
 			FROM blocks
 			WHERE block_number = $1 AND block_hash = $2
 		  UNION ALL
-			SELECT b.block_number, b.parent_hash
+			SELECT b.block_number, b.parent_hash, b.confidence
 			FROM blocks b
 			JOIN walk ON b.block_number = walk.block_number - 1
 			         AND b.block_hash = walk.parent_hash
-			WHERE walk.block_number > (SELECT min(block_number) FROM blocks WHERE confidence <> 'finalized')
+			WHERE walk.confidence <> 'finalized'
 		)
-		SELECT min(block_number) FROM walk
-	`, a.Number, a.Hash).Scan(&from)
+		SELECT min(block_number),
+		       COALESCE(min(block_number) > (SELECT min(block_number) FROM blocks WHERE confidence <> 'finalized'), false)
+		FROM walk
+	`, a.Number, a.Hash).Scan(&low, &stuck)
 	if err != nil {
-		return 0, false, fmt.Errorf("store: promote confidence: walk down from block %d: %w", a.Number, err)
+		return 0, false, false, fmt.Errorf("store: promote confidence: walk down from block %d: %w", a.Number, err)
 	}
-	return uint64(from.Int64), from.Valid, nil
+	return uint64(low.Int64), low.Valid, stuck, nil
 }
 
 // lockAnchor confirms a is still stored and keeps it so until tx ends.

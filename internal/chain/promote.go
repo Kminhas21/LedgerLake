@@ -80,6 +80,10 @@ type ConfidencePromoter struct {
 	fetcher TagFetcher
 	logger  *slog.Logger
 	metrics *metrics.IndexerMetrics
+
+	// anchored is set once any tier has been anchored. Until then a skipped
+	// tier is expected: a fresh database starts above the node's tags.
+	anchored bool
 }
 
 // NewConfidencePromoter builds a ConfidencePromoter. A nil logger falls
@@ -151,15 +155,25 @@ func (p *ConfidencePromoter) RunPromotion(ctx context.Context) error {
 		return fmt.Errorf("chain: confidence promotion: safe=%d finalized=%d: %w",
 			safeBlock.Number, finalizedBlock.Number, err)
 	}
+	skipLevel := slog.LevelInfo
+	if p.anchored {
+		skipLevel = slog.LevelWarn
+	}
+	p.anchored = p.anchored || result.SafeAnchored || result.FinalizedAnchored
 	for _, tier := range []struct {
 		name     string
 		anchored bool
 		anchor   store.Anchor
 	}{{"safe", result.SafeAnchored, safe}, {"finalized", result.FinalizedAnchored, finalized}} {
 		if !tier.anchored {
-			p.logger.Warn("confidence promotion skipped: the store does not hold the node's block",
+			p.logger.Log(ctx, skipLevel, "confidence promotion skipped: the store does not hold the node's block",
 				"tier", tier.name, "block", tier.anchor.Number, "node_hash", tier.anchor.Hash)
 		}
+	}
+
+	if result.StoppedAbove > 0 {
+		p.logger.Warn("confidence promotion stopped at a block that does not link to the one below; older blocks stay unfinalized",
+			"block", result.StoppedAbove)
 	}
 
 	// Recorded only after the transaction has committed — the same

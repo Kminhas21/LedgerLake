@@ -177,8 +177,9 @@ type IndexerMetrics struct {
 	// ConfidenceFinalizedHeight is the same reading for the node's
 	// "finalized" tag. This is the number that makes the Bronze/Silver/Gold
 	// tier model observable on a dashboard: once a promotion pass has
-	// matched the store against it, everything at or below it is immutable (see migrations/002_confidence_tier.up.sql's CHECK and
-	// MarkOrphaned's finalized guard), and on Base it should trail
+	// matched the store against it, everything at or below it is immutable
+	// (see migrations/002_confidence_tier.up.sql's CHECK and MarkOrphaned's
+	// finalized guard), and on Base it should trail
 	// ConfidenceSafeHeight by minutes, following L1 finality. A value of 0
 	// after the promoter has run at least once means the node has never
 	// reported a finalized block -- worth an alert on any chain that has

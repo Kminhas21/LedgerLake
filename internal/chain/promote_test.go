@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
@@ -272,6 +273,60 @@ func TestConfidencePromoter_EmptyStorePromotesNothing(t *testing.T) {
 	node := newFakeTagFetcher().set(SafeTag, 9).set(FinalizedTag, 8)
 
 	require.NoError(t, NewConfidencePromoter(s, node, testLogger()).RunPromotion(context.Background()))
+}
+
+// levelsOf returns a logger and the levels at which msg was logged through it.
+func levelsOf(msg string) (*slog.Logger, *[]slog.Level) {
+	var levels []slog.Level
+	return slog.New(&onRecordHandler{msg: msg, fn: func(r slog.Record) { levels = append(levels, r.Level) }}), &levels
+}
+
+// Blocks that no parent hash leads to can never be promoted from above, so every
+// pass has to say so for as long as they are there.
+func TestConfidencePromoter_WarnsWhilePromotionStopsAboveUnfinalizedBlocks(t *testing.T) {
+	_, _, s := newTestPipeline(t, 64)
+	seedCanonicalChain(t, s, 1, 6)
+	ctx := context.Background()
+	logger, levels := levelsOf("confidence promotion stopped at a block that does not link to the one below; older blocks stay unfinalized")
+	node := newFakeTagFetcher().set(SafeTag, 4).set(FinalizedTag, 3)
+	p := NewConfidencePromoter(s, node, logger)
+
+	require.NoError(t, p.RunPromotion(ctx))
+	require.Empty(t, *levels, "a linked history is not worth a warning")
+
+	_, err := s.DB.ExecContext(ctx, "UPDATE blocks SET parent_hash = '0xother' WHERE block_number = 5")
+	require.NoError(t, err)
+	node.set(SafeTag, 6).set(FinalizedTag, 5)
+	require.NoError(t, p.RunPromotion(ctx))
+	node.set(FinalizedTag, 6)
+	require.NoError(t, p.RunPromotion(ctx))
+
+	assert.Equal(t, []slog.Level{slog.LevelWarn, slog.LevelWarn}, *levels)
+	assert.Equal(t, "safe", confidenceOf(t, s, "blocks", 4))
+	assert.Equal(t, "finalized", confidenceOf(t, s, "blocks", 6))
+}
+
+// A fresh database starts above the node's tags, so skipping is normal until a
+// tier has been anchored for the first time.
+func TestConfidencePromoter_SkippedTierIsAWarningOnlyAfterTheFirstAnchor(t *testing.T) {
+	_, _, s := newTestPipeline(t, 64)
+	seedCanonicalChain(t, s, 5, 8)
+	ctx := context.Background()
+	logger, levels := levelsOf("confidence promotion skipped: the store does not hold the node's block")
+	node := newFakeTagFetcher().set(SafeTag, 4).set(FinalizedTag, 3)
+	p := NewConfidencePromoter(s, node, logger)
+
+	require.NoError(t, p.RunPromotion(ctx))
+	assert.Equal(t, []slog.Level{slog.LevelInfo, slog.LevelInfo}, *levels)
+
+	*levels = nil
+	node.set(SafeTag, 6).set(FinalizedTag, 5)
+	require.NoError(t, p.RunPromotion(ctx))
+	assert.Empty(t, *levels)
+
+	node.setBlock(SafeTag, forkBlock(7, canonicalHash(6)))
+	require.NoError(t, p.RunPromotion(ctx))
+	assert.Equal(t, []slog.Level{slog.LevelWarn}, *levels)
 }
 
 // -----------------------------------------------------------------------
