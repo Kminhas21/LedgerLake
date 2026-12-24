@@ -1,6 +1,7 @@
 package chain
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -33,21 +35,29 @@ func requireRedacted(t *testing.T, err error) {
 	assert.NotContains(t, err.Error(), "/v2/")
 }
 
+// upgrade turns r into a websocket connection and waits for the client's first
+// message (the eth_subscribe request).
+func upgrade(w http.ResponseWriter, r *http.Request) (net.Conn, *bufio.ReadWriter, bool) {
+	sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	conn, buf, err := w.(http.Hijacker).Hijack()
+	if err != nil {
+		return nil, nil, false
+	}
+	_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Accept: "+base64.StdEncoding.EncodeToString(sum[:])+"\r\n\r\n")
+	_, err = buf.ReadByte()
+	return conn, buf, err == nil
+}
+
 // wsServer upgrades to a WebSocket, answers one eth_subscribe, then drops the
 // connection with a close reason that echoes the request path, key included.
 func wsServer(t *testing.T) string {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sum := sha1.Sum([]byte(r.Header.Get("Sec-WebSocket-Key") + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
-		conn, buf, err := w.(http.Hijacker).Hijack()
-		if err != nil {
+		conn, _, ok := upgrade(w, r)
+		if !ok {
 			return
 		}
 		defer conn.Close()
-		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
-			"Sec-WebSocket-Accept: "+base64.StdEncoding.EncodeToString(sum[:])+"\r\n\r\n")
-		if _, err := buf.ReadByte(); err != nil { // the eth_subscribe request
-			return
-		}
 		frame := func(op byte, payload string) {
 			_, _ = conn.Write(append([]byte{0x80 | op, byte(len(payload))}, payload...))
 		}

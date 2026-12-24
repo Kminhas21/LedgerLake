@@ -60,6 +60,9 @@ type Log struct {
 	Removed     bool // the node reports the log as dropped by a reorg
 }
 
+// dialTimeout bounds New's websocket dial. A variable so tests can shorten it.
+var dialTimeout = rpcAttemptTimeout
+
 // Client talks to a Base node over two transports:
 //   - ws, a persistent WebSocket connection, needed later for subscribing
 //     to new blocks/logs as they arrive (a plain HTTP request/response
@@ -113,7 +116,10 @@ func New(ctx context.Context, wsURL, httpURL string) (*Client, error) {
 	// Longest first across both URLs: a shorter part must not split a longer one.
 	slices.SortFunc(redact, func(a, b string) int { return len(b) - len(a) })
 
-	ws, err := rpc.DialWebsocket(ctx, wsURL, "")
+	// The deadline covers the handshake only; the connection outlives dialCtx.
+	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	ws, err := rpc.DialWebsocket(dialCtx, wsURL, "")
 	if err != nil {
 		return nil, redact.wrap(fmt.Errorf("chain: dial ws: %w", err))
 	}
@@ -363,7 +369,10 @@ func (c *Client) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, erro
 	// this call reuses go-ethereum's tested SubscribeNewHead logic
 	// instead of hand-building the "eth_subscribe"/"newHeads" RPC call.
 	wsClient := ethclient.NewClient(c.ws)
-	sub, err := wsClient.SubscribeNewHead(ctx, rawHeaders)
+	// The deadline covers the eth_subscribe call only, not the subscription.
+	subCtx, cancel := context.WithTimeout(ctx, c.retry.effective().attemptTimeout)
+	defer cancel()
+	sub, err := wsClient.SubscribeNewHead(subCtx, rawHeaders)
 	if err != nil {
 		return nil, c.redact.wrap(fmt.Errorf("chain: subscribe newHeads: %w", err))
 	}
