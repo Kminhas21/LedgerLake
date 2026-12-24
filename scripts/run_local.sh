@@ -192,8 +192,11 @@ This script only started infrastructure. The Go binaries run on the host,
 not in a container, for local dev -- the Dockerfile at the repo root exists
 only for deploy/k3s/. To actually run something:
 
-  Run the test suite:
-    export TEST_DATABASE_URL="\$DATABASE_URL"   # the DSN from your .env
+  Run the test suite. Tests truncate tables, so they use their own database
+  and refuse any name not ending in _test. Create it once, then migrate it:
+    docker exec ${PG_CONTAINER} createdb -U ledger ledger_test
+    export TEST_DATABASE_URL="postgres://ledger:ledger@localhost:5432/ledger_test?sslmode=disable"
+    DATABASE_URL="\$TEST_DATABASE_URL" ./scripts/migrate.sh
     go test -p 1 ./...
 
   Start the API (needs only DATABASE_URL, already in .env):

@@ -352,9 +352,16 @@ set -a; source .env; set +a
 go run ./cmd/api        # :8080
 go run ./cmd/indexer    # :9100 metrics; needs the RPC URLs
 
-export TEST_DATABASE_URL="postgres://ledger:ledger@localhost:5432/ledger?sslmode=disable"
+# tests get their own database; create and migrate it once
+docker exec ledgerlake-postgres createdb -U ledger ledger_test
+export TEST_DATABASE_URL="postgres://ledger:ledger@localhost:5432/ledger_test?sslmode=disable"
+DATABASE_URL="$TEST_DATABASE_URL" ./scripts/migrate.sh
 go test -p 1 ./...
 ```
+
+Live-database tests truncate tables, so they refuse to run against a database
+whose name does not end in `_test`. Re-run the `migrate.sh` line after adding a
+migration.
 
 `run_local.sh` starts Postgres, polls `pg_isready` rather than sleeping a
 guessed number of seconds, runs `scripts/migrate.sh`, and only *then* attempts
