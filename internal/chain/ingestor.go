@@ -316,6 +316,9 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 	// resubscribe and a shutdown.
 	defer func() { go sub.Unsubscribe() }()
 
+	heads, stop := i.receiveHeads(sub.Blocks)
+	defer stop()
+
 	idle := time.NewTimer(i.headTimeout)
 	defer idle.Stop()
 
@@ -330,12 +333,9 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 				return fmt.Errorf("ingestor: subscription closed")
 			}
 			return fmt.Errorf("ingestor: subscription error: %w", err)
-		case b, ok := <-sub.Blocks:
+		case b, ok := <-heads:
 			if !ok {
 				return fmt.Errorf("ingestor: subscription closed")
-			}
-			if i.metrics != nil {
-				i.metrics.LastHeadTimestamp.SetToCurrentTime()
 			}
 			if err := i.processBlock(ctx, b); err != nil {
 				if errors.Is(err, ErrPipelineHalted) {
@@ -348,6 +348,47 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 			}
 			// Restarted only now, so time spent processing is not idle time.
 			idle.Reset(i.headTimeout)
+		}
+	}
+}
+
+// receiveHeads forwards heads from in, recording when each one arrives. It
+// queues them itself because processBlock can be busy with a backfill for far
+// longer than a channel buffer lasts, and heads stuck upstream would look like
+// heads that stopped. The returned channel closes when in does; stop ends the
+// forwarding and returns once it has ended.
+//
+// shortcut: the queue is unbounded, cap it if a backfill can outlast days of heads.
+func (i *Ingestor) receiveHeads(in <-chan *Block) (heads <-chan *Block, stop func()) {
+	out, quit := make(chan *Block), make(chan struct{})
+	go func() {
+		defer close(out)
+		var queue []*Block
+		for {
+			var next *Block
+			var send chan<- *Block // nil, so never ready, while the queue is empty
+			if len(queue) > 0 {
+				next, send = queue[0], out
+			}
+			select {
+			case <-quit:
+				return
+			case send <- next:
+				queue = queue[1:]
+			case b, ok := <-in:
+				if !ok {
+					return
+				}
+				if i.metrics != nil {
+					i.metrics.LastHeadTimestamp.SetToCurrentTime()
+				}
+				queue = append(queue, b)
+			}
+		}
+	}()
+	return out, func() {
+		close(quit)
+		for range out {
 		}
 	}
 }

@@ -955,6 +955,7 @@ func TestIngestor_Run_ReconnectsOnSubscriptionError(t *testing.T) {
 
 	// Immediately kill the first subscription.
 	client.subErrCh <- errors.New("connection dropped")
+	require.Eventually(t, func() bool { return client.subscribes.Load() == 2 }, time.Second, time.Millisecond)
 
 	// After reconnecting, the ingestor should still be receiving blocks
 	// on the same fake channel (SubscribeNewHeads returns a fresh
@@ -1106,6 +1107,45 @@ func TestIngestor_Run_StallDoesNotWaitForASilentNode(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("a stalled subscription was not dropped promptly")
 	}
+}
+
+// Heads that arrive while a long backfill holds the ingestor up still count as
+// arriving, however many of them queue behind it.
+func TestIngestor_Run_RecordsHeadsThatArriveDuringABackfill(t *testing.T) {
+	client := newFakeRPCClient()
+	entered, release := make(chan struct{}), make(chan struct{})
+	sink := &blockingSink{entered: entered, release: release}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+	m := metrics.NewIndexerMetrics(prometheus.NewRegistry())
+	ing.SetMetrics(m)
+	runIngestor(t, ing)
+	t.Cleanup(func() { close(release) }) // runs before runIngestor's cleanup
+
+	client.blocksCh <- &Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9"}
+	<-entered
+	for n := uint64(11); n < 60; n++ { // more than every channel in between holds
+		select {
+		case client.blocksCh <- &Block{Number: n}:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("head %d was not taken off the subscription", n)
+		}
+	}
+	m.LastHeadTimestamp.Set(0)
+	client.blocksCh <- &Block{Number: 60}
+	assert.Eventually(t, func() bool { return testutil.ToFloat64(m.LastHeadTimestamp) > 0 }, 2*time.Second, 5*time.Millisecond)
+}
+
+// blockingSink reports its first block on entered, then blocks until release.
+type blockingSink struct {
+	fakeSink
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (s *blockingSink) OnBlock(ctx context.Context, b *Block, logs []Log) error {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+	return s.fakeSink.OnBlock(ctx, b, logs)
 }
 
 // subscribeOnly is the fake node with a real websocket subscription.
