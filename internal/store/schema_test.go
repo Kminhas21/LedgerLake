@@ -179,10 +179,14 @@ func execMigration(t *testing.T, s *Store, name string) error {
 	t.Helper()
 	sqlText, err := os.ReadFile("../../migrations/" + name)
 	require.NoError(t, err)
-	_, err = s.DB.ExecContext(context.Background(), string(sqlText))
+	// One dedicated connection: a failed script leaves its BEGIN open, and the
+	// ROLLBACK must reach that same session.
+	conn, err := s.DB.Conn(context.Background())
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.ExecContext(context.Background(), string(sqlText))
 	if err != nil {
-		// A failed script leaves its BEGIN open on the pooled connection.
-		_, _ = s.DB.ExecContext(context.Background(), "ROLLBACK")
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 	}
 	return err
 }
@@ -230,11 +234,16 @@ func TestMigration005_PostconditionRejectsAWrongShapedIndex(t *testing.T) {
 		require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.down.sql"))
 		require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.up.sql"))
 	})
-	require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.down.sql"))
-	_, err := s.DB.ExecContext(context.Background(),
-		"CREATE INDEX idx_swap_events_unfinalized ON swap_events(block_number)")
-	require.NoError(t, err)
+	for _, create := range []string{
+		"CREATE INDEX idx_swap_events_unfinalized ON swap_events(block_number)",
+		// Right columns and predicate, but it would reject a second swap in a block.
+		"CREATE UNIQUE INDEX idx_swap_events_unfinalized ON swap_events(block_number) WHERE confidence <> 'finalized'",
+	} {
+		require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.down.sql"))
+		_, err := s.DB.ExecContext(context.Background(), create)
+		require.NoError(t, err)
 
-	err = execMigration(t, s, "005_unfinalized_indexes.up.sql")
-	assert.ErrorContains(t, err, "migration 005 did not take effect")
+		err = execMigration(t, s, "005_unfinalized_indexes.up.sql")
+		assert.ErrorContains(t, err, "migration 005 did not take effect", create)
+	}
 }

@@ -14,17 +14,20 @@ CREATE INDEX IF NOT EXISTS idx_blocks_unfinalized
 CREATE INDEX IF NOT EXISTS idx_swap_events_unfinalized
   ON swap_events(block_number) WHERE confidence <> 'finalized';
 
--- IF NOT EXISTS matches on name alone, so check the shape.
+-- IF NOT EXISTS matches on name alone, so check the shape, and that the index
+-- is usable (valid) and not unique.
 DO $$
 DECLARE
     tbl TEXT;
 BEGIN
     FOREACH tbl IN ARRAY ARRAY['blocks', 'swap_events'] LOOP
         IF NOT EXISTS (
-            SELECT 1 FROM pg_indexes
-            WHERE schemaname = 'public' AND tablename = tbl
-              AND indexname = 'idx_' || tbl || '_unfinalized'
-              AND indexdef LIKE '%(block_number) WHERE (confidence <> ''finalized''::text)'
+            SELECT 1 FROM pg_indexes i
+            JOIN pg_index x ON x.indexrelid = to_regclass('public.' || i.indexname)
+            WHERE i.schemaname = 'public' AND i.tablename = tbl
+              AND i.indexname = 'idx_' || tbl || '_unfinalized'
+              AND i.indexdef LIKE '%(block_number) WHERE (confidence <> ''finalized''::text)'
+              AND x.indisvalid AND NOT x.indisunique
         ) THEN
             RAISE EXCEPTION
                 'migration 005 did not take effect: idx_%_unfinalized is missing or has a different definition', tbl;
