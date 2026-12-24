@@ -109,8 +109,8 @@ row *counts*, never row identities: with three competing hashes at one height,
 the heights. Per-row reconstruction would need identities this schema does not
 have — which is exactly why time travel reads `status` directly.
 
-**A `rollback` row is not a reorg.** Crash recovery discards unverifiable
-history above the resume point and writes `operation='rollback'` for it too,
+**A `rollback` row is not a reorg.** Recovery, at startup or in process, discards
+unverifiable history above the resume point and writes `operation='rollback'` for it too,
 indistinguishably — so counting rollback rows counts *withdrawals*, not
 reorgs. That is why `ledgerlake_reorgs_detected_total` comes from the
 pipeline's own once-only signal rather than this table, and why `GET /reorgs`
@@ -162,6 +162,14 @@ fork is deeper than `REORG_LOOKBACK` (default 64) and orphaning a guessed
 range corrupts the index in a way nothing downstream could detect. Halting is
 latched; a restart recovers from the store, not from replaying the head.
 
+A reorg deeper than one block leaves a hole that later heads refill. If the
+chain reorganizes again first, the block above the hole is itself wrong, and
+correct refills are refused as stale or cannot be walked back to a common
+ancestor. A single refusal is just retried, since a lagging node looks the same.
+Once a height has been refused at least 3 times over at least 10 seconds, the
+pipeline runs the crash recovery below in process. If the node was only lagging,
+that costs a refetch: discarded rows are restored when their blocks come back.
+
 **Crash recovery** resumes from `ResumePoint` — the top of the *contiguous*
 run of blocks — not `MAX(block_number)`. A committed reorg rollback deletes
 the abandoned fork's `blocks` rows and writes the new fork's block in the
@@ -172,8 +180,8 @@ never fetches 4 again — a permanent gap nothing downstream could detect.
 **Proven by**, against a live Postgres driven by a scripted RPC fake: crash
 before the reorg commit, crash after it, an interrupted backfill, a competing
 fork after a crash, the original chain winning after a crash, a reorg reaching
-a finalized row, a deep reorg re-ingesting a whole fork, and a concurrent
-finalizer racing the orphaning. **No real Base reorg has ever been observed by
+a finalized row, a deep reorg re-ingesting a whole fork, a second reorg before
+the first is refilled, and a concurrent finalizer racing the orphaning. **No real Base reorg has ever been observed by
 this code** — the argument is that the state machine is exercised over every
 ordering that matters, against real transactions, real `READ COMMITTED`
 semantics and real constraint enforcement, with a fake in exactly one place.

@@ -2181,3 +2181,251 @@ func assertConvergedFork(t *testing.T, ctx context.Context, s *store.Store, want
 	assert.Equal(t, wantRollbacks, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
 		"every rollback that happened must have exactly one version row describing it")
 }
+
+// -----------------------------------------------------------------------
+// A second reorg while the first one's heights are still being refilled
+// -----------------------------------------------------------------------
+
+// headFeed drives an Indexer with heads the way live Base delivers them, five a
+// second, on a clock the test owns.
+type headFeed struct {
+	ix  *Indexer
+	now time.Time
+}
+
+func newHeadFeed(t *testing.T, ix *Indexer) *headFeed {
+	t.Helper()
+	f := &headFeed{ix: ix, now: time.Unix(1800000000, 0)}
+	old := nowFunc
+	nowFunc = func() time.Time { return f.now }
+	t.Cleanup(func() { nowFunc = old })
+	return f
+}
+
+func (f *headFeed) send(b *Block) error {
+	f.now = f.now.Add(200 * time.Millisecond)
+	return f.ix.Ingestor.processBlock(context.Background(), b)
+}
+
+// chainOf builds the blocks from..to of one fork on top of parentHash.
+func chainOf(build func(uint64, string) *Block, from, to uint64, parentHash string) []*Block {
+	var out []*Block
+	for n := from; n <= to; n++ {
+		b := build(n, parentHash)
+		out, parentHash = append(out, b), b.Hash
+	}
+	return out
+}
+
+// assertConvergedOn checks that the store holds exactly 1..tip, linked, ending
+// in fork, with one canonical swap per height and a commit log that replays to
+// that count.
+func assertConvergedOn(t *testing.T, s *store.Store, fork []*Block) {
+	t.Helper()
+	tip := int(fork[len(fork)-1].Number)
+	assert.Equal(t, tip, countRows(t, s, "SELECT count(*) FROM blocks WHERE block_number BETWEEN 1 AND $1", tip))
+	assert.Equal(t, tip, countRows(t, s, "SELECT count(*) FROM blocks"))
+	assert.Equal(t, 0, nonLinkingPairs(t, s))
+	for _, b := range fork {
+		assert.Equal(t, b.Hash, blockHashAt(t, s, b.Number), "height %d", b.Number)
+		assert.Equal(t, "canonical", swapStatusFor(t, s, b.Hash), "height %d", b.Number)
+	}
+	assert.Equal(t, tip, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'canonical'"))
+	_, replayed := replayCommitLog(t, s)
+	assert.Equal(t, tip, replayed, "the commit log must replay to the canonical count")
+}
+
+// The first reorg leaves 1,2,3,_,5b. The chain then moves to a third fork before
+// height 4 is refilled, so every honest answer for 4 contradicts 5b.
+func TestIndexer_SecondReorgBeforeTheRefillConvergesWithoutARestart(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	client := newFakeRPCClient()
+	ix := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, ix, client, 5)
+	feed := newHeadFeed(t, ix)
+
+	forkB := chainOf(forkBlock, 4, 5, canonicalHash(3))
+	serveFork(client, fetcher, forkB...)
+	require.NoError(t, feed.send(forkB[1]))
+
+	forkC := chainOf(altForkBlock, 4, 100, canonicalHash(3))
+	serveFork(client, fetcher, forkC...)
+	require.ErrorIs(t, feed.send(forkC[2]), ErrStaleBlock)
+	for _, b := range forkC[3:] {
+		_ = feed.send(b)
+	}
+
+	require.NoError(t, ix.Pipeline.Halted())
+	assertConvergedOn(t, s, forkC)
+}
+
+// The second reorg replaces a height already refilled: 4c arrives while the store
+// holds 1,2,3,4b,_,6b, and the walk down from 6b stops at the hole.
+func TestIndexer_SecondReorgPartWayThroughTheRefillConvergesWithoutARestart(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	client := newFakeRPCClient()
+	ix := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, ix, client, 6)
+	feed := newHeadFeed(t, ix)
+
+	forkB := chainOf(forkBlock, 4, 6, canonicalHash(3))
+	serveFork(client, fetcher, forkB...)
+	require.NoError(t, feed.send(forkB[2]))
+
+	forkC := chainOf(altForkBlock, 4, 100, canonicalHash(3))
+	serveFork(client, fetcher, forkC...)
+	client.addBlock(forkB[0])
+	client.setLogs(4, swapLogFor(forkB[0], 0))
+	require.Error(t, feed.send(forkC[3]))
+	require.Equal(t, forkB[0].Hash, blockHashAt(t, s, 4), "the refill must have started on the old fork")
+	client.addBlock(forkC[0])
+	client.setLogs(4, swapLogFor(forkC[0], 0))
+	for _, b := range forkC[4:] {
+		_ = feed.send(b)
+	}
+
+	require.NoError(t, ix.Pipeline.Halted())
+	assertConvergedOn(t, s, forkC)
+}
+
+// A node that is two seconds behind the reorg is only behind: nothing recorded is
+// discarded, and the refill succeeds once it catches up.
+func TestIndexer_NodeLaggingForSecondsIsNotTreatedAsASecondReorg(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	client := newFakeRPCClient()
+	ix := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, ix, client, 5)
+	feed := newHeadFeed(t, ix)
+
+	forkB := chainOf(forkBlock, 4, 20, canonicalHash(3))
+	serveFork(client, fetcher, forkB...)
+	require.NoError(t, feed.send(forkB[1]))
+
+	client.addBlock(pipelineBlock(4))
+	before := commitLogSnapshot(t, s)
+	for _, b := range forkB[2:12] {
+		require.ErrorIs(t, feed.send(b), ErrStaleBlock)
+	}
+	assert.Equal(t, before, commitLogSnapshot(t, s))
+	assert.Equal(t, forkB[1].Hash, blockHashAt(t, s, 5), "the correct tip must not be discarded")
+
+	client.addBlock(forkB[0])
+	for _, b := range forkB[12:] {
+		require.NoError(t, feed.send(b))
+	}
+	assertConvergedOn(t, s, forkB)
+	assert.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"))
+}
+
+// A node that lags for longer than recovery waits makes it discard a correct
+// tip. That must cost a refetch and nothing else.
+func TestIndexer_RecoveringBecauseOfALaggingNodeStillConverges(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	client := newFakeRPCClient()
+	ix := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, ix, client, 5)
+	feed := newHeadFeed(t, ix)
+
+	forkB := chainOf(forkBlock, 4, 200, canonicalHash(3))
+	serveFork(client, fetcher, forkB...)
+	require.NoError(t, feed.send(forkB[1]))
+
+	// The abandoned blocks are what the node still serves by number.
+	client.addBlock(pipelineBlock(4))
+	client.addBlock(pipelineBlock(5))
+	client.setLogs(4, swapLogFor(pipelineBlock(4), 0), swapLogFor(forkB[0], 0))
+	client.setLogs(5, swapLogFor(pipelineBlock(5), 0), swapLogFor(forkB[1], 0))
+	for _, b := range forkB[2:70] {
+		_ = feed.send(b)
+	}
+	require.Greater(t, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"), 1,
+		"recovery must have run, or this test shows nothing")
+
+	client.addBlock(forkB[0])
+	client.addBlock(forkB[1])
+	for _, b := range forkB[70:] {
+		_ = feed.send(b)
+	}
+	require.NoError(t, ix.Pipeline.Halted())
+	assertConvergedOn(t, s, forkB)
+	assert.Equal(t, "orphaned", swapStatusFor(t, s, canonicalHash(4)))
+	assert.Equal(t, "orphaned", swapStatusFor(t, s, canonicalHash(5)))
+}
+
+// Recovery may not orphan a finalized row any more than a restart may.
+func TestIndexer_RecoveryHaltsWhenTheRangeToClearIsFinalized(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	client := newFakeRPCClient()
+	ix := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, ix, client, 5)
+	feed := newHeadFeed(t, ix)
+
+	forkB := chainOf(forkBlock, 4, 5, canonicalHash(3))
+	serveFork(client, fetcher, forkB...)
+	require.NoError(t, feed.send(forkB[1]))
+	_, err := s.DB.ExecContext(context.Background(), "UPDATE swap_events SET confidence = 'finalized' WHERE block_hash = $1", forkB[1].Hash)
+	require.NoError(t, err)
+	before := commitLogSnapshot(t, s)
+
+	forkC := chainOf(altForkBlock, 4, 100, canonicalHash(3))
+	serveFork(client, fetcher, forkC...)
+	for _, b := range forkC[2:] {
+		if err = feed.send(b); ix.Pipeline.Halted() != nil {
+			break
+		}
+	}
+	assert.ErrorIs(t, err, ErrPipelineHalted, "the ingestor only stops for a halt it is told about")
+	assert.ErrorIs(t, err, store.ErrFinalizedInRange)
+	assert.Equal(t, before, commitLogSnapshot(t, s))
+	assert.Equal(t, "canonical", swapStatusFor(t, s, forkB[1].Hash))
+}
+
+// A hole delays the halt for a fork deeper than the lookback; it must not
+// prevent it.
+func TestIndexer_SecondReorgBeyondLookbackStillHalts(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	client := newFakeRPCClient()
+	ix := NewIndexer(s, client, fetcher, testPoolAddr, 2, testLogger())
+	ingestCanonical(t, ix, client, 8)
+	feed := newHeadFeed(t, ix)
+
+	forkB := chainOf(forkBlock, 7, 8, canonicalHash(6))
+	serveFork(client, fetcher, forkB...)
+	require.NoError(t, feed.send(forkB[1]))
+
+	forkC := chainOf(altForkBlock, 2, 100, canonicalHash(1))
+	serveFork(client, fetcher, forkC...)
+	var err error
+	for _, b := range forkC[7:] {
+		if err = feed.send(b); ix.Pipeline.Halted() != nil {
+			break
+		}
+	}
+	assert.ErrorIs(t, err, ErrPipelineHalted)
+	assert.ErrorIs(t, err, ErrNoCommonAncestor)
+	assert.Equal(t, canonicalHash(6), blockHashAt(t, s, 6))
+}
+
+// The store can have a hole lower than the one the detector knows about. Recovery
+// discards everything above it, so the ingestor has to go back that far too.
+func TestIndexer_RecoveryRefillsFromItsOwnResumePoint(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	client := newFakeRPCClient()
+	ix := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, ix, client, 5)
+	feed := newHeadFeed(t, ix)
+
+	forkB := chainOf(forkBlock, 4, 5, canonicalHash(3))
+	serveFork(client, fetcher, forkB...)
+	require.NoError(t, feed.send(forkB[1]))
+	_, err := s.DB.ExecContext(context.Background(), "DELETE FROM blocks WHERE block_number = 2")
+	require.NoError(t, err)
+
+	forkC := chainOf(altForkBlock, 4, 100, canonicalHash(3))
+	serveFork(client, fetcher, forkC...)
+	for _, b := range forkC[2:] {
+		_ = feed.send(b)
+	}
+	require.NoError(t, ix.Pipeline.Halted())
+	assertConvergedOn(t, s, forkC)
+}
