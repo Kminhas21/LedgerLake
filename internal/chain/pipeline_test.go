@@ -265,6 +265,18 @@ func forkBlock(n uint64, parentHash string) *Block {
 	}
 }
 
+// addFork registers on fetcher a fork leaving the canonical chain just above
+// ancestor, and returns its block at tip.
+func addFork(fetcher *fakeFetcher, ancestor, tip uint64) *Block {
+	b := forkBlock(ancestor+1, canonicalHash(ancestor))
+	fetcher.add(b)
+	for n := ancestor + 2; n <= tip; n++ {
+		b = forkBlock(n, b.Hash)
+		fetcher.add(b)
+	}
+	return b
+}
+
 // altForkBlock builds a block on a *second* competing fork at height n,
 // hashed 0xh<n>c so it can never be confused with the 0xh<n>b fork or with
 // the original chain's 0xh<n>.
@@ -1046,6 +1058,61 @@ func TestPipeline_ResumeSurvivesReorgDeeperThanOneAfterRestart(t *testing.T) {
 	assert.Equal(t, uint64(3), seen[0].CommonAncestor)
 	assert.Equal(t, 2, seen[0].Depth)
 	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM swap_events WHERE status = 'orphaned'"))
+}
+
+// TestPipeline_DefaultLookbackAfterRestart drives the default window end to
+// end: a restart seeds the ring from the store, then the first head reveals a
+// deep fork. 640 blocks deep resolves; one deeper halts and changes nothing.
+func TestPipeline_DefaultLookbackAfterRestart(t *testing.T) {
+	const tip = 1000
+	for _, tc := range []struct {
+		depth    uint64
+		resolves bool
+	}{{640, true}, {641, false}} {
+		t.Run(fmt.Sprintf("depth %d", tc.depth), func(t *testing.T) {
+			before, fetcher, s := newTestPipeline(t, 0)
+			ctx := context.Background()
+
+			// All but the tip is written directly: ingesting it block by block
+			// would only make the test slow.
+			_, err := s.DB.ExecContext(ctx, `
+				INSERT INTO blocks (block_number, block_hash, parent_hash, timestamp)
+				SELECT n, '0xh' || n, '0xh' || (n - 1), to_timestamp(1700000000 + n)
+				FROM generate_series(1, $1::bigint) n`, tip-1)
+			require.NoError(t, err)
+			_, _, err = before.Resume(ctx)
+			require.NoError(t, err)
+			require.NoError(t, feed(t, before, pipelineBlock(tip)))
+
+			restarted := NewPipeline(s, NewReorgDetector(fetcher, 0), testLogger())
+			resumeAt, _, err := restarted.Resume(ctx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(tip), resumeAt)
+			var seen []ReorgEvent
+			restarted.WatchReorgs(func(ev ReorgEvent) { seen = append(seen, ev) })
+
+			ancestor := tip - tc.depth
+			err = restarted.OnBlock(ctx, addFork(fetcher, ancestor, tip+1), nil)
+
+			if !tc.resolves {
+				assert.ErrorIs(t, err, ErrPipelineHalted)
+				assert.ErrorIs(t, err, ErrNoCommonAncestor)
+				assert.Empty(t, seen)
+				assert.Equal(t, "canonical", swapStatusFor(t, s, canonicalHash(tip)))
+				assert.Equal(t, tip, countRows(t, s, "SELECT count(*) FROM blocks"))
+				assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"))
+				return
+			}
+			require.NoError(t, err)
+			require.NoError(t, restarted.Halted())
+			require.Len(t, seen, 1)
+			assert.Equal(t, ancestor, seen[0].CommonAncestor)
+			assert.Equal(t, int(tc.depth), seen[0].Depth)
+			assert.Equal(t, "orphaned", swapStatusFor(t, s, canonicalHash(tip)))
+			assert.Equal(t, int(ancestor)+1, countRows(t, s, "SELECT count(*) FROM blocks"),
+				"the common ancestor and everything below it stay, plus the new head")
+		})
+	}
 }
 
 // TestPipeline_ResumePointIsNotTheMaximumHeight pins the distinction the

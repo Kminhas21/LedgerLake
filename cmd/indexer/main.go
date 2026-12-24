@@ -13,7 +13,8 @@
 //	BASE_HTTP_URL  Base mainnet HTTP RPC endpoint (required)
 //	POOL_ADDRESS   pool to index (default: the WETH/USDC 0.05% pool)
 //	REORG_LOOKBACK how many blocks of history to keep for reorg
-//	               resolution (default 64)
+//	               resolution (default 640, about 2 minutes at Base's
+//	               roughly five blocks a second)
 //	METRICS_ADDR   address the Prometheus /metrics listener binds to
 //	               (default :9100). This binary runs no other HTTP server,
 //	               so without this listener its own metrics — reorgs
@@ -88,7 +89,7 @@ func run(logger *slog.Logger) error {
 	if pool == "" {
 		pool = defaultPool
 	}
-	lookback, err := envInt("REORG_LOOKBACK", 64)
+	lookback, err := envInt("REORG_LOOKBACK", chain.DefaultReorgLookback)
 	if err != nil {
 		return err
 	}

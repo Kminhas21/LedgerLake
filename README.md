@@ -158,9 +158,16 @@ rather than by matching message text: `ErrChainGap` is advisory and the block
 is still recorded; `ErrFetchBlock` and `ErrStaleBlock` are retryable with
 nothing consumed (the latter is the guard against splicing two forks into one
 apparent chain); and `ErrNoCommonAncestor` **halts the pipeline**, because the
-fork is deeper than `REORG_LOOKBACK` (default 64) and orphaning a guessed
+fork is deeper than `REORG_LOOKBACK` (default 640) and orphaning a guessed
 range corrupts the index in a way nothing downstream could detect. Halting is
 latched; a restart recovers from the store, not from replaying the head.
+
+The lookback is counted in blocks, but what matters is the time it covers: 640
+blocks is about 2 minutes at Base's measured ~5 blocks per second (December
+2026). It has to reach past the node's `safe` head, measured at 86 and 222
+blocks behind the tip, since anything newer may still be reorganized. The
+ancestor walk makes one request per block, so a reorg that deep takes about 22
+seconds to resolve at the measured 23 ms each; heads queue meanwhile.
 
 A reorg deeper than one block leaves a hole that later heads refill. If the
 chain reorganizes again first, the block above the hole is itself wrong, and
@@ -447,7 +454,7 @@ binaries themselves.)
 | `DATABASE_URL` | both | yes | — |
 | `BASE_WS_URL` / `BASE_HTTP_URL` | indexer | yes | — |
 | `POOL_ADDRESS` | indexer | no | WETH/USDC 0.05% (`0xd0b5…f224`) |
-| `REORG_LOOKBACK` | indexer | no | `64` |
+| `REORG_LOOKBACK` | indexer | no | `640` blocks (~2 minutes at ~5 blocks/s) |
 | `METRICS_ADDR` | indexer | no | `:9100` |
 | `PROMOTION_INTERVAL` | indexer | no | `1m` |
 | `HTTP_ADDR` | api | no | `:8080` |
