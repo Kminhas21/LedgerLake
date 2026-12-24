@@ -368,7 +368,7 @@ every RPC attempt 15s, and resubscribes after 60s without a head.
 datasource and the dashboard into the Grafana service in
 `docker-compose.yml`, so they load on startup. See
 [Limitations](#limitations) #6 for how far that has actually been exercised —
-the honest answer is Prometheus yes, Grafana never.
+the honest answer is both, against live Base data, for minutes rather than days.
 
 ---
 
@@ -471,7 +471,13 @@ section is honest.
    token ordering and ×10^12 scaling; and the block tags `latest` 49694169 /
    `safe` 49694144 / `finalized` 49693581, supported and correctly ordered,
    which is what the confidence design rests on — moving the tier
-   distribution from all-`unsafe` to `safe=27 / unsafe=48`.
+   distribution from all-`unsafe` to `safe=27 / unsafe=48`. Repeated in
+   December 2026 after the RPC paths were reworked, with a hard kill, an
+   offline gap and a restart in the middle: 304 consecutive blocks, every
+   parent hash linking, `commit_log` replaying to the canonical count, no
+   errors. Base was producing about five blocks a second by then. The run was
+   shorter than the ~20 minutes Base takes to finalize, so promotion to
+   `finalized` by block hash is proven against Postgres, not yet live.
 2. **A longer run found a real defect, and it is fixed.** An accidental
    unattended run stayed up against live Base for four days. The first ~13.6
    hours ingested cleanly — ~24,000 blocks, 2,379 append commits, zero
@@ -508,19 +514,15 @@ section is honest.
    It is tested against a live Postgres. But neither binary calls it and no
    endpoint exposes it, so `schema_change` rows do not occur in practice — a
    capability of `internal/store`, not of the running system.
-6. **`view_output` is invalidated but never populated, and Grafana has never
-   been opened.** Reorg invalidation deletes overlapping windows in the
-   reorg's own transaction, but no refresh job writes them, so `GET
+6. **`view_output` is invalidated but never populated.** Reorg invalidation
+   deletes overlapping windows in the reorg's own transaction, but no refresh
+   job writes them, so `GET
    /views/{name}/output` returns `[]` in practice — the rollout control plane
    is fully reachable (register, promote, roll back) but what it rolls out has
-   no output behind it. On the dashboard side, `prom/prometheus` pulls and
-   runs here, `job=api` reported `health: up` against a real `cmd/api`, and
-   all eight of the dashboard's panel queries returned `status: "success"`
-   against that live Prometheus — real proof the PromQL is valid, not just
-   that the JSON parses. `grafana/grafana` has failed to pull after ~35
-   attempts across two tags, every one a CDN `EOF` on a different blob, so the
-   provisioning committed here is structurally valid and unverified: **no
-   panel has ever been rendered.**
+   no output behind it. On the dashboard side, the provisioned Grafana
+   has been run once (13.2, December 2026) against a live indexer and API:
+   both scrape targets were up and all eight data panels rendered. No panel has
+   ever drawn a real reorg, because none has been observed (see 3).
 7. **k3s manifests exist but have never been applied to a cluster.**
    `deploy/k3s/` has a Namespace, a migrations Job, and Deployments/Service
    for both binaries; `docker build` was verified locally. There is no
