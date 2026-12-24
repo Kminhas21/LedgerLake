@@ -17,7 +17,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: gofmt
-        run: test -z "$(gofmt -l . | tee /dev/stderr)"
+        run: out=$(gofmt -l .); echo "$out"; test -z "$out"
       - run: go build ./...
       - run: go vet ./...
       - run: ./scripts/env_precedence_test.sh
