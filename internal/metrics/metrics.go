@@ -276,9 +276,9 @@ func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 // replacement); 5 and 20 split the remaining "normal" range roughly by
 // order of magnitude; 64 is chain.NewReorgDetector's own default
 // maxLookback, so "21-64" is every reorg this indexer can still resolve
-// without operator intervention and "65+" is every reorg that would in
-// fact halt the pipeline (ErrNoCommonAncestor) -- seeing any count at all
-// in that last bucket is itself the alert.
+// without operator intervention. Only resolved reorgs are counted: one past
+// the lookback halts the pipeline (ErrNoCommonAncestor) without counting, so
+// "65+" can only count when REORG_LOOKBACK is raised above 64.
 var depthBucketBounds = []struct {
 	upTo  int
 	label string
