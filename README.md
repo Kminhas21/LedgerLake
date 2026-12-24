@@ -229,9 +229,9 @@ check and the write is structurally excluded rather than merely unlikely to be
 hit, and it re-counts afterwards and aborts if anything changed, because being
 silently *skipped* is not the same as being handled. This replaced a
 check-then-act version proven racy under `READ COMMITTED`. View rollout uses
-the same shape one layer up: read the status, decide legality, then `UPDATE
-... WHERE status = <what was read>`, with zero rows matched reported as
-`ErrLostRace` rather than clobbered.
+the same shape one layer up: read status and percentage, decide legality, then
+`UPDATE ... WHERE status = <read> AND rollout_pct = <read>`, with zero rows
+matched reported as `ErrLostRace` rather than clobbered.
 
 What is *not* here: multi-writer version-conflict detection on the commit
 log. `parent_version_id` is populated and walkable, but it is lineage, not
@@ -248,7 +248,7 @@ puts it behind whatever the environment already provides.
 GET  /health                          liveness (does not touch the DB, on purpose)
 GET  /metrics                         Prometheus — API-side collectors only
 GET  /events                          most recent canonical swaps, newest first (cap 100)
-GET  /events/{as_of_block}            canonical chain truncated at a height, oldest first
+GET  /events/{as_of_block}            canonical chain truncated at a height, oldest first (max 10,000 rows)
 GET  /tables/{name}                   row count, plus latest commit for swap_events
 GET  /reorgs                          commit_log rows with operation rollback|restore
 GET  /views                           every registered view version and its rollout state
@@ -266,16 +266,26 @@ different column sets** — `/events` omits `sender` and `liquidity`, both omit
 `parent_hash`, `ingested_at`, `confidence` and `status`, and they sort in
 opposite directions. Use `POST /query` for a specific projection.
 
+`/events/{as_of_block}` and `/query` refuse, with a 400, any result above
+10,000 rows rather than truncating it; narrow with `POST /query` and a
+`block_number` range.
+
 Every non-2xx is `{"error": "..."}` with a matching status — including an
 unrecovered panic, which is why this package carries its own recovery
 middleware rather than chi's (chi's answers with a bare, bodiless 500). 4xx
 messages are written to be shown to a caller; 5xx is always the fixed string
 `internal server error`, with the real cause logged server-side, so a
-database outage or a leaked DSN can never surface in a response body.
+database outage or a leaked DSN can never surface in a response body. Unknown
+routes (404) and wrong methods (405, with `Allow`) use the same shape. Database
+reads are cut off after 10s (a 500), and both HTTP listeners drop clients that
+are slow to send a request or sit idle. Values
+the database cannot hold — out-of-range integers, heights or view versions,
+malformed timestamps, NUL bytes — are a 400, not a 500.
 
 **`/query` is a hand-written recursive-descent parser** over exactly one
 statement shape — no `OR`, parens, `ORDER BY`, joins or aggregates — with
 results always ordered by `(block_number, log_index)`.
+`=` and `!=` on the address and hash columns ignore hex case.
 
 ```
 SELECT <cols | *> FROM swap_events [WHERE <col> <op> <lit> [AND ...]] [AS OF <block>]
@@ -333,7 +343,9 @@ cmd/indexer  :9100   ledgerlake_reorgs_detected_total{depth_bucket=}   counter
 
 Four decisions worth naming. `ledgerlake_view_rollout_pct` is *absent* rather
 than zero once a version is rolled back — an absent series and a 0% rollout
-are different facts. Reorg counters are incremented only *after* the
+are different facts. It is read from `materialized_views` at scrape time, so
+every other registered version is reported, across restarts, with its stored
+percentage. Reorg counters are incremented only *after* the
 transaction commits, so a rolled-back write is never counted. A bind failure
 on `:9100` is logged loudly while ingestion continues: instrumentation never
 gains the power to stop the indexer. And
@@ -354,7 +366,7 @@ the honest answer is Prometheus yes, Grafana never.
 
 ## Running it locally
 
-Go 1.26.5+, Docker, and a Base mainnet RPC key.
+Go 1.26.12+, Docker, and a Base mainnet RPC key.
 
 ```bash
 cp .env.example .env      # then fill in BASE_WS_URL / BASE_HTTP_URL
@@ -364,9 +376,16 @@ set -a; source .env; set +a
 go run ./cmd/api        # :8080
 go run ./cmd/indexer    # :9100 metrics; needs the RPC URLs
 
-export TEST_DATABASE_URL="postgres://ledger:ledger@localhost:5432/ledger?sslmode=disable"
+# tests get their own database; create and migrate it once
+docker exec ledgerlake-postgres createdb -U ledger ledger_test
+export TEST_DATABASE_URL="postgres://ledger:ledger@localhost:5432/ledger_test?sslmode=disable"
+DATABASE_URL="$TEST_DATABASE_URL" ./scripts/migrate.sh
 go test -p 1 ./...
 ```
+
+Live-database tests truncate tables, so they refuse to run against a database
+whose name does not end in `_test`. Re-run the `migrate.sh` line after adding a
+migration.
 
 `run_local.sh` starts Postgres, polls `pg_isready` rather than sleeping a
 guessed number of seconds, runs `scripts/migrate.sh`, and only *then* attempts
@@ -386,11 +405,15 @@ that still needed doing** — `IF NOT EXISTS` reporting success over a table
 with the wrong shape is exactly how a migrated-looking database turns out not
 to be one. `-v ON_ERROR_STOP=1` is not optional: without it `psql` exits 0
 even when a migration failed and rolled back. Both binaries then verify the
-schema at startup and refuse to run against a database missing a migration,
-naming the file to apply — because the failure that replaces is worse. A
-database missing `003` indexes happily until the first reorg that re-adopts an
-orphaned block, then halts with "reorg could not be persisted and cannot be
-replayed", pointing at the chain rather than at the migration nobody ran.
+schema at startup and refuse to run against a database missing a migration it
+needs (`001`–`004`), naming the file to apply — because the failure that
+replaces is worse. A database missing `003` indexes happily until the first
+reorg that re-adopts an orphaned block, then halts with "reorg could not be
+persisted and cannot be replayed", pointing at the chain rather than at the
+migration nobody ran. `005` is not checked: it only adds partial indexes over
+not-yet-finalized rows, so that promotion does not rescan finalized history.
+
+Each binary caps its database pool at 10 connections.
 
 ---
 

@@ -1,5 +1,5 @@
 // Package metrics is LedgerLake's Prometheus instrumentation: the
-// collector types cmd/indexer and cmd/api build at startup, the machinery
+// collectors cmd/indexer and cmd/api register at startup, the machinery
 // for constructing them against an isolated registry in tests, and the
 // small amount of shared logic (bucketing a reorg's depth, exposing a
 // database-derived gauge, running a bare /metrics listener) that both
@@ -17,23 +17,17 @@
 // process holding it ever calls Inc/Add/Set -- only a *Vec stays invisible
 // until WithLabelValues is actually called. So if IndexerMetrics (which
 // only cmd/indexer's code ever writes to: reorgs, orphaned rows, ingestion
-// lag) and APIMetrics (which only cmd/api's code ever writes to: rollout
-// percentage) were fields on one struct built by one constructor, then
-// whichever binary called that constructor for its own purposes would also
-// register the *other* binary's fields -- and cmd/api's /metrics would
-// report ledgerlake_rows_orphaned_total pinned at zero forever, the exact
-// "worse than missing" failure mode this task's brief calls out for
-// metrics with no writer at all, just inflicted by architecture instead of
-// by omission.
+// lag) were registered as a side effect of something cmd/api also builds,
+// cmd/api's /metrics would report ledgerlake_rows_orphaned_total pinned at
+// zero forever, the exact "worse than missing" failure mode this task's
+// brief calls out for metrics with no writer at all, just inflicted by
+// architecture instead of by omission.
 //
-// The fix is the two structs below, each built by its own constructor
-// against a *prometheus.Registry the caller supplies, plus a
-// production-use default *per struct*, not one shared default. Those
-// per-struct defaults live in internal/chain and internal/api respectively
-// -- not in this package -- specifically so that constructing one can never
-// happen as a side effect of importing this package from the other
-// binary's dependency graph. See internal/chain's and internal/api's own
-// metrics.go for that wiring and the fuller reasoning.
+// So each binary registers only its own, against a *prometheus.Registry it
+// supplies: cmd/indexer builds IndexerMetrics (its production default lives
+// in internal/chain, not here, so importing this package never constructs
+// it), and cmd/api registers the database-backed collectors
+// RegisterCommitLogSize and RegisterViewRolloutPct against its own registry.
 //
 // # promauto.With(reg), not promauto.New*
 //
@@ -114,8 +108,8 @@ func NewRegistry() *prometheus.Registry {
 // IndexerMetrics holds every collector cmd/indexer's own process produces:
 // what it observed while following the chain and writing to Postgres. It
 // says nothing about view rollout state -- that is cmd/api's story to
-// tell, via APIMetrics -- because cmd/indexer's code never touches
-// materialized_views.
+// tell, via RegisterViewRolloutPct -- because cmd/indexer's code never
+// touches materialized_views.
 type IndexerMetrics struct {
 	// ReorgsDetected counts every chain reorganization this indexer has
 	// resolved, labelled by a bounded depth_bucket (see DepthBucket) rather
@@ -228,11 +222,18 @@ type IndexerMetrics struct {
 // wired to internal/chain.DefaultMetricsRegistry.
 func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 	f := promauto.With(reg)
+	reorgs := f.NewCounterVec(prometheus.CounterOpts{
+		Name: "ledgerlake_reorgs_detected_total",
+		Help: "Total number of chain reorganizations this indexer has detected and resolved, by depth_bucket.",
+	}, []string{"depth_bucket"})
+	// Every bucket exists at 0 from startup: a series born at the first reorg
+	// has no earlier sample, so increase() would never show that reorg.
+	for _, b := range depthBucketBounds {
+		reorgs.WithLabelValues(DepthBucket(b.upTo))
+	}
+	reorgs.WithLabelValues(DepthBucket(depthBucketBounds[len(depthBucketBounds)-1].upTo + 1))
 	return &IndexerMetrics{
-		ReorgsDetected: f.NewCounterVec(prometheus.CounterOpts{
-			Name: "ledgerlake_reorgs_detected_total",
-			Help: "Total number of chain reorganizations this indexer has detected and resolved, by depth_bucket.",
-		}, []string{"depth_bucket"}),
+		ReorgsDetected: reorgs,
 		RowsOrphaned: f.NewCounter(prometheus.CounterOpts{
 			Name: "ledgerlake_rows_orphaned_total",
 			Help: "Total number of swap_events rows marked orphaned by a resolved chain reorganization.",
@@ -257,42 +258,6 @@ func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 			Name: "ledgerlake_last_head_timestamp_seconds",
 			Help: "Unix time the ingestor last received a chain head. 0 means none since start.",
 		}),
-	}
-}
-
-// APIMetrics holds the collector cmd/api's own process produces directly:
-// the rollout percentage of a materialized view version, moved only by an
-// operator calling POST /views/{name}/promote or /rollback. The
-// commit_log_size gauge is deliberately not a field here -- see
-// RegisterCommitLogSize's doc comment for why a *sql.DB-backed collector
-// cannot be part of a struct this package's production default constructs
-// before a database connection exists.
-type APIMetrics struct {
-	// ViewRolloutPct is the current rollout percentage of one
-	// (view_name, version), set when a promote lands and removed --not
-	// zeroed, removed -- the moment that version reaches 'rolled_back'.
-	// Removing rather than zeroing is what keeps the series count bounded:
-	// versions accumulate in materialized_views forever (it is this
-	// project's audit trail), but 'rolled_back' is a terminal state in
-	// this project's rollout state machine (internal/control's doc
-	// comment) -- a retired version never comes back, so there is never a
-	// reason to report a percentage for it again. A value of 0 here would
-	// be indistinguishable from "just registered, not yet promoted";
-	// absence is the only representation that does not lie about a version
-	// that was pulled.
-	ViewRolloutPct *prometheus.GaugeVec
-}
-
-// NewAPIMetrics builds an APIMetrics whose collectors are registered
-// against reg. See NewIndexerMetrics's doc comment -- the same reasoning
-// applies here, mirrored for cmd/api's own default in internal/api.
-func NewAPIMetrics(reg prometheus.Registerer) *APIMetrics {
-	f := promauto.With(reg)
-	return &APIMetrics{
-		ViewRolloutPct: f.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "ledgerlake_view_rollout_pct",
-			Help: "Current rollout percentage of one materialized view version. Absent once the version is rolled_back.",
-		}, []string{"view_name", "version"}),
 	}
 }
 
@@ -375,12 +340,8 @@ type commitLogSizeCollector struct {
 
 // RegisterCommitLogSize registers a commit_log_size collector against reg.
 //
-// This is not a field on APIMetrics because it needs a *sql.DB, which does
-// not exist yet at the point production wiring builds the per-process
-// default (internal/api's package-level var runs at package init, before
-// main() has opened a database connection) -- so it is registered
-// explicitly, once, from cmd/api's own main() after the DB handle is
-// known. See that file for the call site.
+// It needs a *sql.DB, so it is registered explicitly, once, from cmd/api's
+// own main() after the DB handle is known. See that file for the call site.
 func RegisterCommitLogSize(reg prometheus.Registerer, db *sql.DB) error {
 	return reg.Register(&commitLogSizeCollector{db: db, timeout: commitLogQueryTimeout})
 }
@@ -409,12 +370,75 @@ func (c *commitLogSizeCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(commitLogSizeDesc, prometheus.GaugeValue, n)
 }
 
+// viewRolloutPctDesc describes the view_rollout_pct gauge.
+var viewRolloutPctDesc = prometheus.NewDesc(
+	"ledgerlake_view_rollout_pct",
+	"Current rollout percentage of one materialized view version. Absent once the version is rolled_back.",
+	[]string{"view_name", "version"}, nil,
+)
+
+// viewRolloutPctCollector reads materialized_views at scrape time, so the
+// series survive a restart and cannot drift from the table.
+type viewRolloutPctCollector struct {
+	db      *sql.DB
+	timeout time.Duration
+}
+
+// RegisterViewRolloutPct registers a view_rollout_pct collector against reg:
+// one series per (view_name, version) that is not rolled_back. 'rolled_back'
+// is terminal and reported by absence, not 0 -- 0 would be a rollout
+// percentage, not "pulled".
+func RegisterViewRolloutPct(reg prometheus.Registerer, db *sql.DB) error {
+	return reg.Register(&viewRolloutPctCollector{db: db, timeout: commitLogQueryTimeout})
+}
+
+func (c *viewRolloutPctCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- viewRolloutPctDesc
+}
+
+// Collect reports a query failure as an invalid metric, for the same reason
+// commitLogSizeCollector does.
+func (c *viewRolloutPctCollector) Collect(ch chan<- prometheus.Metric) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	defer cancel()
+
+	fail := func(err error) {
+		ch <- prometheus.NewInvalidMetric(viewRolloutPctDesc, fmt.Errorf("metrics: view_rollout_pct: %w", err))
+	}
+	rows, err := c.db.QueryContext(ctx,
+		`SELECT view_name, version, rollout_pct FROM materialized_views WHERE status <> 'rolled_back'`)
+	if err != nil {
+		fail(err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, version string
+		var pct float64
+		if err := rows.Scan(&name, &version, &pct); err != nil {
+			fail(err)
+			return
+		}
+		ch <- prometheus.MustNewConstMetric(viewRolloutPctDesc, prometheus.GaugeValue, pct, name, version)
+	}
+	if err := rows.Err(); err != nil {
+		fail(err)
+	}
+}
+
 // shutdownTimeout bounds how long Serve waits for its listener to close
 // once its context is cancelled, matching internal/api/server.go's Serve
 // -- see that method's doc comment for why the bound exists and why it is
 // applied via a background context rather than the (already-cancelled) ctx
 // Serve was called with.
 const shutdownTimeout = 10 * time.Second
+
+// Bounds on a slow or idle client, matching internal/api/server.go's.
+const (
+	readHeaderTimeout = 5 * time.Second
+	readTimeout       = 30 * time.Second
+	idleTimeout       = 60 * time.Second // longer than a Prometheus scrape interval
+)
 
 // Serve runs a bare HTTP server exposing only /metrics, gathered from
 // gatherer, until ctx is cancelled -- then shuts it down gracefully and
@@ -432,7 +456,8 @@ const shutdownTimeout = 10 * time.Second
 func Serve(ctx context.Context, addr string, gatherer prometheus.Gatherer) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{}))
-	srv := &http.Server{Addr: addr, Handler: mux}
+	srv := &http.Server{Addr: addr, Handler: mux,
+		ReadHeaderTimeout: readHeaderTimeout, ReadTimeout: readTimeout, IdleTimeout: idleTimeout}
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()

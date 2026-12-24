@@ -31,3 +31,10 @@ func TestOpen_Succeeds(t *testing.T) {
 	err := s.WithTx(context.Background(), func(tx *sql.Tx) error { return nil })
 	assert.NoError(t, err)
 }
+
+// Both binaries get their pool from Open, and database/sql's default is
+// unlimited: an API burst could take every server slot from the indexer.
+func TestOpen_BoundsTheConnectionPool(t *testing.T) {
+	s := openTestStore(t)
+	assert.Equal(t, 10, s.DB.Stats().MaxOpenConnections)
+}

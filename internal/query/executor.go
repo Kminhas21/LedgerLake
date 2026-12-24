@@ -5,11 +5,18 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// MaxRows is the hard bound on how many rows one Execute call will return.
+// MaxRows is the hard bound on how many rows one Execute call, or one
+// store.TableAsOfBlock call, will return.
 //
 // swap_events grows continuously — the indexer is appending to it while
 // queries run — and this layer is about to sit behind an HTTP endpoint, so
@@ -43,7 +50,9 @@ var errUnknownColumn = errors.New("unknown column")
 // comparing the wrong kind of literal against a column's type, and so on —
 // as distinct from a failure talking to the database (a dropped connection,
 // swap_events itself missing, a scan error). Every such validation error
-// plan() produces is wrapped in this sentinel.
+// plan() produces is wrapped in this sentinel, as is a value only Postgres
+// could judge and refused (see executionError); that error carries Postgres's
+// own message, which reaches the caller.
 //
 // It exists for the HTTP layer built on top of this package
 // (internal/api/query_handler.go): that layer has to answer "is this a 400
@@ -55,7 +64,7 @@ var errUnknownColumn = errors.New("unknown column")
 // way to tell the two apart from outside this package would be matching on
 // message text, which silently breaks the moment a message here is
 // reworded. ErrTooManyRows is already this package's other sentinel in the
-// same spirit; this one covers everything plan() itself can refuse.
+// same spirit; this one covers every refusal of the query itself.
 var ErrInvalidQuery = errors.New("query: invalid query")
 
 // columnType is how a column behaves in a comparison. It is coarser than the
@@ -294,7 +303,7 @@ func Execute(ctx context.Context, db *sql.DB, q *Query) ([]map[string]interface{
 
 	rows, err := db.QueryContext(ctx, stmt, args...)
 	if err != nil {
-		return nil, fmt.Errorf("query: execute: %w", err)
+		return nil, executionError("execute", err)
 	}
 	defer rows.Close()
 
@@ -336,9 +345,35 @@ func Execute(ctx context.Context, db *sql.DB, q *Query) ([]map[string]interface{
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("query: reading rows: %w", err)
+		return nil, executionError("reading rows", err)
 	}
 	return out, nil
+}
+
+// IsDataException reports whether Postgres refused a value (SQLSTATE class 22:
+// bad timestamp, unknown time zone, overflow), which is the caller's mistake.
+// A refusal while connecting is ours whatever its code, so it never counts.
+func IsDataException(err error) bool {
+	return dataException(err) != nil
+}
+
+func dataException(err error) *pgconn.PgError {
+	var connErr *pgconn.ConnectError
+	var pgErr *pgconn.PgError
+	if errors.As(err, &connErr) || !errors.As(err, &pgErr) || !strings.HasPrefix(pgErr.Code, "22") {
+		return nil
+	}
+	return pgErr
+}
+
+// executionError is the backstop behind plan(): a value only Postgres can judge
+// (timestamps have too many spellings to check here) is still an invalid query.
+func executionError(step string, err error) error {
+	if pgErr := dataException(err); pgErr != nil {
+		// Message only: the wrapped driver error is not written for a caller.
+		return fmt.Errorf("%w: %s", ErrInvalidQuery, pgErr.Message)
+	}
+	return fmt.Errorf("query: %s: %w", step, err)
 }
 
 // loadSchemaFor picks between the cached schema and a fresh read; see the
@@ -377,6 +412,11 @@ func plan(q *Query, schema *tableSchema) (stmt string, args []interface{}, resul
 	where := []string{"status = 'canonical'"}
 
 	if q.HasAsOf {
+		// block_number is a BIGINT; the driver cannot encode a larger uint64.
+		if q.AsOfBlock > math.MaxInt64 {
+			return "", nil, nil, fmt.Errorf("%w: AS OF %d is above the largest block number, %d",
+				ErrInvalidQuery, q.AsOfBlock, int64(math.MaxInt64))
+		}
 		args = append(args, q.AsOfBlock)
 		where = append(where, fmt.Sprintf("block_number <= $%d", len(args)))
 	}
@@ -486,6 +526,11 @@ func buildFilter(f Filter, idx int, schema *tableSchema) (clause string, arg int
 				"(status = 'canonical'), so orphaned rows are never returned")
 	}
 
+	// Postgres text cannot hold NUL, and no other type accepts it either.
+	if strings.IndexByte(f.Value, 0) >= 0 {
+		return "", nil, fmt.Errorf("query: the value compared with %s contains a NUL byte", c.name)
+	}
+
 	op, err := sqlOperator(f.Op)
 	if err != nil {
 		return "", nil, err
@@ -500,9 +545,15 @@ func buildFilter(f Filter, idx int, schema *tableSchema) (clause string, arg int
 		if err := requireIntegerLiteral(f); err != nil {
 			return "", nil, err
 		}
-		cast := "bigint"
+		cast, bits := "bigint", 64
 		if c.typ == colInt {
-			cast = "int"
+			cast, bits = "int", 32
+		}
+		// Checked here because the driver fails to encode an oversized value
+		// before Postgres ever sees it.
+		if _, err := strconv.ParseInt(f.Value, 10, bits); err != nil {
+			return "", nil, fmt.Errorf("query: %s is a %d-bit integer column and %q is out of range",
+				c.name, bits, f.Value)
 		}
 		return fmt.Sprintf("%s %s $%d::%s", c.name, op, idx, cast), f.Value, nil
 
@@ -523,7 +574,11 @@ func buildFilter(f Filter, idx int, schema *tableSchema) (clause string, arg int
 		}
 		// No cast: the parameter is text and so is the column, which is what
 		// makes ordering comparisons on text work.
-		return fmt.Sprintf("%s %s $%d", c.name, op, idx), f.Value, nil
+		value := f.Value
+		if f.Op == OpEq || f.Op == OpNeq {
+			value = storedHexCase(c.name, value)
+		}
+		return fmt.Sprintf("%s %s $%d", c.name, op, idx), value, nil
 
 	case colTimestamp:
 		if f.Literal != LiteralString {
@@ -555,6 +610,27 @@ func buildFilter(f Filter, idx int, schema *tableSchema) (clause string, arg int
 	return "", nil, fmt.Errorf(
 		"query: %s has Postgres type %q, which this query layer cannot compare against a literal; "+
 			"it can still be listed in the SELECT list", c.name, c.pgType)
+}
+
+// storedHexCase respells a hex value the way the indexer wrote it — addresses
+// EIP-55 checksummed, hashes lowercase — so equality is case-blind while the
+// column stays bare and its index usable. Anything else is returned unchanged.
+func storedHexCase(column, value string) string {
+	lower := strings.ToLower(value)
+	if !strings.HasPrefix(lower, "0x") {
+		return value
+	}
+	switch column {
+	case "pool_address", "sender":
+		if common.IsHexAddress(lower) {
+			return common.HexToAddress(lower).Hex()
+		}
+	case "block_hash", "parent_hash", "tx_hash":
+		if b, err := hexutil.Decode(lower); err == nil && len(b) == common.HashLength {
+			return lower
+		}
+	}
+	return value
 }
 
 // sqlOperator maps an Op onto its SQL text. It rejects anything outside the

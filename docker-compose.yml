@@ -38,7 +38,7 @@ services:
       POSTGRES_USER: ledger
       POSTGRES_PASSWORD: ledger
       POSTGRES_DB: ledger
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     # "The container is running" and "Postgres is accepting connections"
     # are different moments -- initdb runs first. Without this healthcheck
@@ -56,7 +56,7 @@ services:
   prometheus:
     image: prom/prometheus:latest
     container_name: ledgerlake-prometheus
-    ports: ["9090:9090"]
+    ports: ["127.0.0.1:9090:9090"]
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     # prometheus.yml scrapes cmd/indexer and cmd/api on the *host*, since
@@ -71,11 +71,11 @@ services:
   grafana:
     image: grafana/grafana:latest
     container_name: ledgerlake-grafana
-    ports: ["3000:3000"]
+    ports: ["127.0.0.1:3000:3000"]
     environment:
-      # Local-only default credential. Fine for a throwaway dev instance
-      # nobody exposes beyond localhost; do not carry this into anything
-      # that leaves a laptop.
+      # Local-only default credential. Tolerable only because every port in
+      # this file is published on 127.0.0.1; do not carry it into anything
+      # reachable from another machine.
       GF_SECURITY_ADMIN_PASSWORD: admin
     # Both the Prometheus datasource and the LedgerLake Overview dashboard
     # are provisioned from files in this repo, so `docker compose up -d

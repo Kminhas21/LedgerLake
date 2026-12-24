@@ -10,8 +10,8 @@
 # The URL is the compose *service* name, not the container_name and not
 # localhost. Inside the grafana container, "localhost" is grafana itself;
 # "prometheus" resolves over the compose network to the prometheus service.
-# The host port mapping (9090:9090) is irrelevant here -- this connection
-# never leaves the Docker network.
+# The host port mapping (127.0.0.1:9090:9090) is irrelevant here -- this
+# connection never leaves the Docker network.
 #
 # uid is pinned rather than generated. grafana/dashboard.json refers to this
 # datasource by that exact uid, so the two have to agree by construction: a

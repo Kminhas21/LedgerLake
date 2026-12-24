@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/assert"
@@ -471,7 +472,7 @@ func TestCASStatus_LostRaceIsReportedNotClobbered(t *testing.T) {
 	// READ COMMITTED, this UPDATE's WHERE clause evaluates against the
 	// *current* committed row (status = 'promoting' now, not 'canary'), so
 	// the compare-and-swap must not match.
-	ok, err := views.CASStatus(ctx, tx1, "price", v, from1, views.StatusPromoting, 30, sql.NullString{})
+	ok, err := views.CASStatus(ctx, tx1, "price", v, from1, views.StatusPromoting, pct1, 30, sql.NullString{})
 	require.NoError(t, err, "a lost race is reported via the bool, not an error")
 	assert.False(t, ok, "the stale write must not report success")
 	require.NoError(t, tx1.Rollback())
@@ -518,4 +519,79 @@ func TestState_SurvivesRestart(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, views.StatusPromoting, gotStatus, "a fresh connection must read the committed status, not a default")
 	assert.Equal(t, 60, gotPct)
+}
+
+// raceWinner runs `call` while another transaction holds an uncommitted
+// promote of the same row to winnerPct, and returns call's error. The
+// ordering is forced by the row lock, not by timing: call reads the old
+// committed row, blocks on its UPDATE, and only then does the winner commit.
+func raceWinner(t *testing.T, db *sql.DB, v, winnerPct int, call func(tx *sql.Tx) error) error {
+	t.Helper()
+	ctx := context.Background()
+
+	winner, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer winner.Rollback() //nolint:errcheck // no-op once committed; unblocks the loser on failure
+	require.NoError(t, Promote(ctx, winner, "price", v, winnerPct))
+
+	loser, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+	go func() {
+		err := call(loser)
+		if err == nil {
+			err = loser.Commit()
+		} else {
+			_ = loser.Rollback()
+		}
+		done <- err
+	}()
+
+	require.Eventually(t, func() bool {
+		var n int
+		err := db.QueryRowContext(ctx, `
+			SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event <> 'advisory'
+		`).Scan(&n)
+		return err == nil && n > 0
+	}, 10*time.Second, 10*time.Millisecond, "the second writer never blocked on the row")
+
+	require.NoError(t, winner.Commit())
+	return <-done
+}
+
+// TestPromote_OverlappingPromoteLosesRace: both callers see promoting/20; the
+// one asking for less writes second and must not lower the percentage.
+func TestPromote_OverlappingPromoteLosesRace(t *testing.T) {
+	db := openTestControl(t)
+	v := registerView(t, db, "price")
+	withTx(t, db, func(tx *sql.Tx) error { return Promote(context.Background(), tx, "price", v, 20) })
+
+	err := raceWinner(t, db, v, 80, func(tx *sql.Tx) error {
+		return Promote(context.Background(), tx, "price", v, 50)
+	})
+
+	assert.ErrorIs(t, err, ErrLostRace)
+	status, pct := currentState(t, db, "price", v)
+	assert.Equal(t, views.StatusPromoting, status)
+	assert.Equal(t, 80, pct)
+}
+
+// TestRollback_RacingPromoteLosesRace: a rollback that read the percentage
+// before a promote committed must not write that stale value back.
+func TestRollback_RacingPromoteLosesRace(t *testing.T) {
+	db := openTestControl(t)
+	v := registerView(t, db, "price")
+	withTx(t, db, func(tx *sql.Tx) error { return Promote(context.Background(), tx, "price", v, 20) })
+
+	err := raceWinner(t, db, v, 80, func(tx *sql.Tx) error {
+		return Rollback(context.Background(), tx, "price", v, "regression")
+	})
+
+	assert.ErrorIs(t, err, ErrLostRace)
+	status, pct := currentState(t, db, "price", v)
+	assert.Equal(t, views.StatusPromoting, status)
+	assert.Equal(t, 80, pct)
+	assert.False(t, rollbackReason(t, db, "price", v).Valid)
 }

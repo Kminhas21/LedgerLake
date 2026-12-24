@@ -3,6 +3,8 @@ package metrics
 import (
 	"context"
 	"database/sql"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -77,8 +79,31 @@ func TestNewIndexerMetrics_ReorgsDetected_IncrementsPerLabel(t *testing.T) {
 	want := `
 		# HELP ledgerlake_reorgs_detected_total Total number of chain reorganizations this indexer has detected and resolved, by depth_bucket.
 		# TYPE ledgerlake_reorgs_detected_total counter
+		ledgerlake_reorgs_detected_total{depth_bucket="0"} 0
 		ledgerlake_reorgs_detected_total{depth_bucket="1"} 2
 		ledgerlake_reorgs_detected_total{depth_bucket="2-5"} 1
+		ledgerlake_reorgs_detected_total{depth_bucket="6-20"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="21-64"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="65+"} 0
+	`
+	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(want), "ledgerlake_reorgs_detected_total"))
+}
+
+// increase() needs a sample from before the first reorg, or that reorg never
+// shows; so every depth_bucket has to exist at 0 from startup.
+func TestNewIndexerMetrics_ReorgsDetected_EveryBucketStartsAtZero(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	NewIndexerMetrics(reg)
+
+	want := `
+		# HELP ledgerlake_reorgs_detected_total Total number of chain reorganizations this indexer has detected and resolved, by depth_bucket.
+		# TYPE ledgerlake_reorgs_detected_total counter
+		ledgerlake_reorgs_detected_total{depth_bucket="0"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="1"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="2-5"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="6-20"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="21-64"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="65+"} 0
 	`
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(want), "ledgerlake_reorgs_detected_total"))
 }
@@ -128,37 +153,6 @@ func TestNewIndexerMetrics_ConfidenceHeights_SetIndependently(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// APIMetrics
-// -----------------------------------------------------------------------
-
-// TestNewAPIMetrics_ViewRolloutPct_SetAndDeleteLabelValues proves the
-// collector both sets and removes a series for one (view_name, version)
-// label pair -- the two operations internal/api's PromoteView and
-// RollbackView actually call. Removal is asserted by gathering the whole
-// family and finding it empty, not by reading a zero value: DeleteLabelValues
-// makes the series stop existing, which is a different, stronger claim than
-// "reads back as 0".
-func TestNewAPIMetrics_ViewRolloutPct_SetAndDeleteLabelValues(t *testing.T) {
-	reg := prometheus.NewRegistry()
-	m := NewAPIMetrics(reg)
-
-	m.ViewRolloutPct.WithLabelValues("price", "1").Set(50)
-
-	want := `
-		# HELP ledgerlake_view_rollout_pct Current rollout percentage of one materialized view version. Absent once the version is rolled_back.
-		# TYPE ledgerlake_view_rollout_pct gauge
-		ledgerlake_view_rollout_pct{version="1",view_name="price"} 50
-	`
-	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(want), "ledgerlake_view_rollout_pct"),
-		"the series must exist, with the right value, after Set")
-
-	m.ViewRolloutPct.DeleteLabelValues("price", "1")
-
-	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(""), "ledgerlake_view_rollout_pct"),
-		"the series must be entirely gone after DeleteLabelValues, not merely reset to zero")
-}
-
-// -----------------------------------------------------------------------
 // commit_log_size collector
 // -----------------------------------------------------------------------
 
@@ -182,7 +176,7 @@ func openTestMetricsDB(t *testing.T) *sql.DB {
 	require.NoError(t, err)
 	t.Cleanup(release)
 
-	_, err = db.ExecContext(context.Background(), "TRUNCATE swap_events, commit_log, blocks RESTART IDENTITY")
+	_, err = db.ExecContext(context.Background(), "TRUNCATE swap_events, commit_log, blocks, materialized_views RESTART IDENTITY")
 	require.NoError(t, err)
 	return db
 }
@@ -356,4 +350,76 @@ func TestNewRegistry_IsIsolatedPerCall(t *testing.T) {
 	c := prometheus.NewCounter(prometheus.CounterOpts{Name: "isolation_probe_total"})
 	a.MustRegister(c)
 	b.MustRegister(prometheus.NewCounter(prometheus.CounterOpts{Name: "isolation_probe_total"}))
+}
+
+// -----------------------------------------------------------------------
+// view_rollout_pct collector
+// -----------------------------------------------------------------------
+
+// A registry built after the rows already exist is what an API restart looks
+// like: nothing was promoted in this process, the values come from the table.
+func TestRegisterViewRolloutPct_ReportsStoredRowsExceptRolledBack(t *testing.T) {
+	db := openTestMetricsDB(t)
+	_, err := db.ExecContext(context.Background(), `
+		INSERT INTO materialized_views (view_name, version, definition_hash, rollout_pct, status, definition) VALUES
+		('price', 1, 'h', 100, 'live', '{}'),
+		('price', 2, 'h', 10, 'canary', '{}'),
+		('ohlc_1m', 1, 'h', 50, 'promoting', '{}'),
+		('ohlc_1m', 2, 'h', 80, 'rolled_back', '{}')`)
+	require.NoError(t, err)
+
+	reg := prometheus.NewRegistry()
+	require.NoError(t, RegisterViewRolloutPct(reg, db))
+
+	const header = `
+		# HELP ledgerlake_view_rollout_pct Current rollout percentage of one materialized view version. Absent once the version is rolled_back.
+		# TYPE ledgerlake_view_rollout_pct gauge
+	`
+	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(header+`
+		ledgerlake_view_rollout_pct{version="1",view_name="ohlc_1m"} 50
+		ledgerlake_view_rollout_pct{version="1",view_name="price"} 100
+		ledgerlake_view_rollout_pct{version="2",view_name="price"} 10
+	`), "ledgerlake_view_rollout_pct"))
+
+	// Read at scrape time: a later change shows without re-registering.
+	_, err = db.ExecContext(context.Background(),
+		`UPDATE materialized_views SET status = 'rolled_back' WHERE view_name = 'price'`)
+	require.NoError(t, err)
+	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(header+`
+		ledgerlake_view_rollout_pct{version="1",view_name="ohlc_1m"} 50
+	`), "ledgerlake_view_rollout_pct"))
+}
+
+// An unreachable database must fail the scrape, not look like "no views".
+func TestRegisterViewRolloutPct_QueryFailureFailsTheScrape(t *testing.T) {
+	db := openTestMetricsDB(t)
+	reg := prometheus.NewRegistry()
+	require.NoError(t, RegisterViewRolloutPct(reg, db))
+	require.NoError(t, db.Close())
+
+	_, err := reg.Gather()
+	assert.ErrorContains(t, err, "view_rollout_pct")
+}
+
+// TestServe_DropsAClientThatNeverFinishesItsHeaders is the metrics listener's
+// half of the slow-client bound internal/api's server has.
+func TestServe_DropsAClientThatNeverFinishesItsHeaders(t *testing.T) {
+	const addr = "127.0.0.1:19194"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = Serve(ctx, addr, prometheus.NewRegistry()) }()
+
+	var conn net.Conn
+	require.Eventually(t, func() bool {
+		c, err := net.Dial("tcp", addr)
+		conn = c
+		return err == nil
+	}, 2*time.Second, 20*time.Millisecond)
+	defer conn.Close()
+
+	_, err := io.WriteString(conn, "GET /metrics HTTP/1.1\r\n")
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(8*time.Second)))
+	_, err = io.ReadAll(conn)
+	assert.NoError(t, err, "the server must close the connection, not wait for the rest")
 }

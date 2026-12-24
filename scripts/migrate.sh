@@ -21,23 +21,25 @@
 #   ./scripts/migrate.sh
 #
 # Reads DATABASE_URL from the environment, falling back to .env if present.
+# scripts/env_precedence_test.sh checks that order.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 # --- configuration -----------------------------------------------------
 
 # .env is optional (an operator may already have exported everything, e.g.
-# CI), but when it exists it should be the single source of truth so nobody
-# has to type their DSN twice. `set -a` exports every variable .env defines
-# for the rest of this script; it does not override a variable the caller
-# already exported, since `source` just re-assigns and re-exporting the
-# same value is a no-op.
+# CI), and supplies DATABASE_URL so nobody has to type their DSN twice.
+# `source` overwrites variables the caller already exported, so the caller's
+# DATABASE_URL is saved first and put back afterwards: it wins over .env.
+# `set -a` exports every variable .env defines for the rest of this script.
+caller_database_url="${DATABASE_URL:-}"
 if [ -f .env ]; then
   set -a
   # shellcheck disable=SC1091
   source .env
   set +a
 fi
+DATABASE_URL="${caller_database_url:-${DATABASE_URL:-}}"
 
 : "${DATABASE_URL:?DATABASE_URL is not set. Copy .env.example to .env and fill it in, or export DATABASE_URL yourself.}"
 
