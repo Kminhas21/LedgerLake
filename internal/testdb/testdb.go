@@ -30,6 +30,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -47,6 +48,9 @@ const acquireTimeout = 2 * time.Minute
 // releases it. Hold it for the whole of a test that truncates or reads the
 // shared tables.
 //
+// It refuses any database whose name does not end in _test, because every
+// caller truncates tables next: call it before the first write.
+//
 // The lock is session-scoped, so it is taken on one dedicated connection
 // pulled out of the pool rather than on the pool itself: a pooled query
 // could run on any connection, and releasing from a different one than
@@ -57,6 +61,19 @@ func Acquire(ctx context.Context, db *sql.DB) (func(), error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("testdb: connection for the shared test lock: %w", err)
+	}
+
+	var name string
+	if err := conn.QueryRowContext(ctx, "SELECT current_database()").Scan(&name); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("testdb: reading the database name: %w", err)
+	}
+	if !strings.HasSuffix(name, "_test") {
+		_ = conn.Close()
+		return nil, fmt.Errorf("testdb: refusing database %q: live tests truncate its tables, so its name must end in _test. "+
+			"Create one with `docker exec ledgerlake-postgres createdb -U ledger ledger_test`, migrate it with "+
+			"`DATABASE_URL=postgres://ledger:ledger@localhost:5432/ledger_test?sslmode=disable ./scripts/migrate.sh`, "+
+			"and point TEST_DATABASE_URL at the same URL", name)
 	}
 
 	waitCtx, cancel := context.WithTimeout(ctx, acquireTimeout)
