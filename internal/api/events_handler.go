@@ -1,10 +1,14 @@
 package api
 
 import (
+	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 
 	"github.com/go-chi/chi/v5"
+
+	"miniedge/blockchain/internal/query"
 )
 
 // eventsLimit bounds the /events feed to the most recent handful of swaps.
@@ -55,6 +59,13 @@ func (s *Server) ListEventsAsOf(w http.ResponseWriter, r *http.Request) {
 	}
 
 	snap, err := s.Store.TableAsOfBlock(r.Context(), "swap_events", block)
+	if errors.Is(err, query.ErrTooManyRows) {
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf(
+			"more than %d rows at or below block %d; use POST /query with a block range, "+
+				"e.g. WHERE block_number >= <from> AND block_number <= <to>",
+			query.MaxRows, block), nil)
+		return
+	}
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "", err)
 		return
