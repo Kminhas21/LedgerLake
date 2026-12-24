@@ -87,7 +87,7 @@ func TestClient_HTTPErrorsAreRedacted(t *testing.T) {
 		"LatestBlock":   func() error { _, err := c.LatestBlock(ctx); return err },
 		"BlockByNumber": func() error { _, err := c.BlockByNumber(ctx, 1); return err },
 		"BlockByHash":   func() error { _, err := c.BlockByHash(ctx, "0x01"); return err },
-		"Logs":          func() error { _, err := c.Logs(ctx, 1, 2, "0x01"); return err },
+		"Logs":          func() error { _, err := c.Logs(ctx, "0x01", "0x01"); return err },
 		"BlockByTag":    func() error { _, err := c.BlockByTag(ctx, SafeTag); return err },
 		"ChainID":       func() error { _, err := c.ChainID(ctx); return err },
 	} {

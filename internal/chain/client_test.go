@@ -2,13 +2,17 @@ package chain
 
 import (
 	"context"
+	"io"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
+	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -104,4 +108,28 @@ func TestConvertLog(t *testing.T) {
 	assert.Equal(t, topic0.Hex(), out.Topics[0])
 	assert.Equal(t, "", out.Topics[1], "unset topics must stay empty, not panic")
 	assert.Equal(t, []byte{0x01, 0x02}, out.Data)
+}
+
+// Logs must name the block by hash, not by height: a height can belong to
+// another fork on the backend that answers. A node that does not know the hash
+// answers with an error, which must not turn into an empty block.
+func TestClient_Logs_QueriesByBlockHash(t *testing.T) {
+	var body []byte
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"unknown block"}}`)
+	}))
+	defer srv.Close()
+	httpClient, err := ethclient.Dial(srv.URL)
+	require.NoError(t, err)
+	defer httpClient.Close()
+	hash := common.HexToHash("0xfeed").Hex()
+
+	logs, err := (&Client{http: httpClient}).Logs(context.Background(), hash, "0x01")
+
+	require.ErrorContains(t, err, "unknown block")
+	assert.Nil(t, logs)
+	assert.Contains(t, string(body), `"blockHash":"`+hash+`"`)
+	assert.NotContains(t, string(body), "fromBlock")
 }

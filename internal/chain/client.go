@@ -187,20 +187,23 @@ func (c *Client) BlockByHash(ctx context.Context, hash string) (*Block, error) {
 	return headerToBlock(h)
 }
 
-// Logs fetches Uniswap V3 Swap event logs emitted by the pool at addr
-// between fromBlock and toBlock (both inclusive). It filters at the RPC
-// level using SwapEventTopic so the node only returns Swap logs, not
-// every event the pool contract emits.
+// Logs fetches Uniswap V3 Swap event logs emitted by the pool at addr in the
+// block with hash blockHash. It filters at the RPC level using SwapEventTopic
+// so the node only returns Swap logs, not every event the pool contract emits.
+//
+// The block is named by hash, not height (see BlockByHash): a backend that is
+// lagging or on another fork answers "unknown block" instead of returning some
+// other block's logs, or none.
 //
 // This uses ethclient's typed FilterLogs rather than hand-building the
-// eth_getLogs JSON arguments: FilterLogs takes care of encoding block
-// numbers, the address, and the topic filter correctly, which is easy to
-// get subtly wrong by hand (e.g. block numbers must be hex-encoded
-// strings, and topics is a nested array matching each topic position).
-func (c *Client) Logs(ctx context.Context, fromBlock, toBlock uint64, addr string) ([]Log, error) {
+// eth_getLogs JSON arguments: FilterLogs takes care of encoding the block
+// hash, the address, and the topic filter correctly, which is easy to get
+// subtly wrong by hand (e.g. topics is a nested array matching each topic
+// position).
+func (c *Client) Logs(ctx context.Context, blockHash, addr string) ([]Log, error) {
+	hash := common.HexToHash(blockHash)
 	query := ethereum.FilterQuery{
-		FromBlock: new(big.Int).SetUint64(fromBlock),
-		ToBlock:   new(big.Int).SetUint64(toBlock),
+		BlockHash: &hash,
 		Addresses: []common.Address{common.HexToAddress(addr)},
 		Topics:    [][]common.Hash{{common.HexToHash(SwapEventTopic)}},
 	}
@@ -212,7 +215,7 @@ func (c *Client) Logs(ctx context.Context, fromBlock, toBlock uint64, addr strin
 		return err
 	})
 	if err != nil {
-		return nil, c.redact.wrap(fmt.Errorf("chain: getLogs %d-%d: %w", fromBlock, toBlock, err))
+		return nil, c.redact.wrap(fmt.Errorf("chain: getLogs %s: %w", blockHash, err))
 	}
 
 	out := make([]Log, 0, len(raw))

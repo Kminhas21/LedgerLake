@@ -404,12 +404,10 @@ HTTP answers point queries. There is no `CHAIN_ID` variable — the indexer
 verifies it is talking to 8453 against the live connection at startup, and a
 check against the node itself cannot be fooled by a stale config value.
 
-**`Client.Logs` takes a block range but is only ever called with one block.**
-Alchemy's free tier caps `eth_getLogs` at 10 blocks (`-32600`); the sole call
-site always passes `fromBlock == toBlock` and backfill loops per block, so
-the indexer is free-tier-safe by construction rather than by an explicit
-check. Fragile in one specific way: "optimizing" backfill into a wide range
-query would work in testing and fail on the first gap wider than 10.
+**`Client.Logs` asks for one block, by hash.** A backend that is lagging or on
+another fork answers "unknown block", which is retried on the next head, rather
+than returning a different block's logs or none. It is also one block per
+`eth_getLogs`, inside Alchemy's free-tier cap of 10 (`-32600`).
 
 ---
 

@@ -70,15 +70,19 @@ func (f *fakeRPCClient) BlockByNumber(ctx context.Context, n uint64) (*Block, er
 	return b, nil
 }
 
-func (f *fakeRPCClient) Logs(ctx context.Context, fromBlock, toBlock uint64, addr string) ([]Log, error) {
+func (f *fakeRPCClient) Logs(ctx context.Context, blockHash, addr string) ([]Log, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.logsErr != nil {
 		return nil, f.logsErr
 	}
 	var out []Log
-	for n := fromBlock; n <= toBlock; n++ {
-		out = append(out, f.logsByBlock[n]...)
+	for _, logs := range f.logsByBlock {
+		for _, l := range logs {
+			if l.BlockHash == blockHash {
+				out = append(out, l)
+			}
+		}
 	}
 	return out, nil
 }
