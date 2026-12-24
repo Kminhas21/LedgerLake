@@ -58,7 +58,9 @@
 // package's own input validation, or a message internal/query or
 // internal/control specifically wrote to be shown to whoever asked (see
 // query_handler.go and views_handler.go for how each classifies its
-// errors using sentinel errors rather than string matching). A 5xx
+// errors using sentinel errors rather than string matching). One exception to
+// "written to be shown": when Postgres itself refuses a value in a query (a
+// bad timestamp, say), its message for that value passes through. A 5xx
 // message is always the fixed string "internal server error" — the real
 // error is logged server-side and never reaches the response body, so a
 // database outage, a SQL syntax mistake in this package's own code, or a
