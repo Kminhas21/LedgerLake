@@ -166,8 +166,9 @@ The lookback is counted in blocks, but what matters is the time it covers: 640
 blocks is about 2 minutes at Base's measured ~5 blocks per second (December
 2026). It has to reach past the node's `safe` head, measured at 86 and 222
 blocks behind the tip, since anything newer may still be reorganized. The
-ancestor walk makes one request per block, so a reorg that deep takes about 22
-seconds to resolve at the measured 23 ms each; heads queue meanwhile.
+ancestor walk makes one request per block, so a walk that deep takes about 22
+seconds at the measured 23 ms each. Refetching the replaced blocks comes on top;
+heads queue meanwhile.
 
 A reorg deeper than one block leaves a hole that later heads refill. If the
 chain reorganizes again first, the block above the hole is itself wrong, and
