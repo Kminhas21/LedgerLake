@@ -28,7 +28,7 @@ import (
 // TestDepthBucket_MapsRepresentativeDepthsToTheRightBucket drives every
 // documented bucket edge, including both the boundary values and the
 // extremes at either end (a defensive <=0 input, and a fork far past the
-// 64-block lookback). Each case pins the exact label a dashboard reader
+// 640-block lookback). Each case pins the exact label a dashboard reader
 // would key a query on -- a bucket that silently shifted by one depth would
 // misclassify real reorgs without any test here failing, unless every
 // boundary is checked on both sides.
@@ -46,8 +46,10 @@ func TestDepthBucket_MapsRepresentativeDepthsToTheRightBucket(t *testing.T) {
 		{20, "6-20"},
 		{21, "21-64"},
 		{64, "21-64"},
-		{65, "65+"},
-		{1000, "65+"},
+		{65, "65-640"},
+		{640, "65-640"},
+		{641, "641+"},
+		{10000, "641+"},
 	}
 	for _, tc := range cases {
 		assert.Equalf(t, tc.want, DepthBucket(tc.depth), "depth=%d", tc.depth)
@@ -84,7 +86,8 @@ func TestNewIndexerMetrics_ReorgsDetected_IncrementsPerLabel(t *testing.T) {
 		ledgerlake_reorgs_detected_total{depth_bucket="2-5"} 1
 		ledgerlake_reorgs_detected_total{depth_bucket="6-20"} 0
 		ledgerlake_reorgs_detected_total{depth_bucket="21-64"} 0
-		ledgerlake_reorgs_detected_total{depth_bucket="65+"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="65-640"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="641+"} 0
 	`
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(want), "ledgerlake_reorgs_detected_total"))
 }
@@ -103,7 +106,8 @@ func TestNewIndexerMetrics_ReorgsDetected_EveryBucketStartsAtZero(t *testing.T) 
 		ledgerlake_reorgs_detected_total{depth_bucket="2-5"} 0
 		ledgerlake_reorgs_detected_total{depth_bucket="6-20"} 0
 		ledgerlake_reorgs_detected_total{depth_bucket="21-64"} 0
-		ledgerlake_reorgs_detected_total{depth_bucket="65+"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="65-640"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="641+"} 0
 	`
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(want), "ledgerlake_reorgs_detected_total"))
 }

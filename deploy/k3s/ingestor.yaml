@@ -81,7 +81,7 @@ spec:
             - name: POOL_ADDRESS
               value: "0xd0b53d9277642d899df5c87a3966a349a798f224"
             - name: REORG_LOOKBACK
-              value: "64"
+              value: "640" # blocks: about 2 minutes at Base's ~5 per second
             - name: METRICS_ADDR
               value: ":9100"
             - name: PROMOTION_INTERVAL

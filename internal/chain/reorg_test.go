@@ -356,6 +356,38 @@ func TestReorgDetector_NoCommonAncestor_ReturnsError(t *testing.T) {
 		"must have genuinely walked the fork across the whole window before giving up")
 }
 
+// TestReorgDetector_DefaultLookbackIs640Blocks pins the default window at its
+// exact edge: a common ancestor 640 blocks below the tip is found, one block
+// deeper is not.
+func TestReorgDetector_DefaultLookbackIs640Blocks(t *testing.T) {
+	const tip = 1000
+	for _, tc := range []struct {
+		depth    int
+		resolves bool
+	}{{640, true}, {641, false}} {
+		t.Run(fmt.Sprintf("depth %d", tc.depth), func(t *testing.T) {
+			ancestor := uint64(tip - tc.depth)
+			fetcher := newFakeFetcher()
+			detector := NewReorgDetector(fetcher, 0)
+			for n := uint64(1); n <= tip; n++ {
+				detector.RecordBlock(pipelineBlock(n))
+			}
+			head := addFork(fetcher, ancestor, tip+1)
+
+			ev, err := detector.CheckAncestor(context.Background(), head)
+			if !tc.resolves {
+				assert.Nil(t, ev)
+				assert.ErrorIs(t, err, ErrNoCommonAncestor)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, ev)
+			assert.Equal(t, ancestor, ev.CommonAncestor)
+			assert.Equal(t, tc.depth, ev.Depth)
+		})
+	}
+}
+
 // TestReorgDetector_CheckAncestor_SmallBlockNumbers_NoUnderflow proves the
 // walk terminates safely when the chain is only one block deep — the case
 // a naive `for n := b.Number-1; ...; n--` mishandles because n wraps past
@@ -492,7 +524,7 @@ func TestReorgDetector_AncestorWalk_RespectsContextCancellation(t *testing.T) {
 
 // TestReorgDetector_AncestorWalk_AppliesPerFetchTimeout proves each fetch
 // gets its own deadline rather than running unbounded on the caller's
-// context: a lookback-deep walk is up to 64 sequential round trips, and an
+// context: a lookback-deep walk is up to 640 sequential round trips, and an
 // unresponsive node must not be able to hold the caller's head loop for
 // all of them.
 func TestReorgDetector_AncestorWalk_AppliesPerFetchTimeout(t *testing.T) {
