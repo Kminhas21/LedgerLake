@@ -267,7 +267,10 @@ unrecovered panic, which is why this package carries its own recovery
 middleware rather than chi's (chi's answers with a bare, bodiless 500). 4xx
 messages are written to be shown to a caller; 5xx is always the fixed string
 `internal server error`, with the real cause logged server-side, so a
-database outage or a leaked DSN can never surface in a response body. Values
+database outage or a leaked DSN can never surface in a response body. Unknown
+routes (404) and wrong methods (405, with `Allow`) use the same shape. Database
+reads are cut off after 10s (a 500), and both HTTP listeners drop clients that
+are slow to send a request or sit idle. Values
 the database cannot hold — out-of-range integers, heights or view versions,
 malformed timestamps, NUL bytes — are a 400, not a 500.
 
