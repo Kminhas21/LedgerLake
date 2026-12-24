@@ -79,3 +79,35 @@ func TestRunQuery_DatabaseFailureStillReturnsFixed500(t *testing.T) {
 	decodeBody(t, rec, &body)
 	assert.Equal(t, genericServerError, body.Error)
 }
+
+func TestEventsAndViews_BadValuesReturn400(t *testing.T) {
+	s := openTestServer(t)
+	for name, tc := range map[string]struct {
+		method, path string
+		body         any
+		wantMsg      string
+	}{
+		"event height above int8":   {http.MethodGet, "/events/9223372036854775808", nil, "as_of_block"},
+		"output version above int4": {http.MethodGet, "/views/price/output?version=2147483648", nil, "version"},
+		"promote version above int4": {http.MethodPost, "/views/price/promote",
+			promoteRequest{Version: 2147483648, RolloutPct: 50}, "version"},
+		"rollback version above int4": {http.MethodPost, "/views/price/rollback",
+			rollbackRequest{Version: 2147483648, Reason: "x"}, "version"},
+		"NUL in registered view name": {http.MethodPost, "/views",
+			map[string]any{"view_name": "a\x00b", "kind": "price"}, "view_name"},
+		"NUL in registered params": {http.MethodPost, "/views",
+			map[string]any{"view_name": "a", "kind": "price", "params": map[string]any{"p": "a\x00b"}}, "params"},
+		"NUL in output view name":    {http.MethodGet, "/views/a%00b/output?version=1", nil, "view name"},
+		"invalid UTF-8 in view name": {http.MethodGet, "/views/a%FFb/output?version=1", nil, "view name"},
+		"NUL in promote view name": {http.MethodPost, "/views/a%00b/promote",
+			promoteRequest{Version: 1, RolloutPct: 50}, "view name"},
+		"NUL in rollback view name": {http.MethodPost, "/views/a%00b/rollback",
+			rollbackRequest{Version: 1, Reason: "x"}, "view name"},
+		"NUL in rollback reason": {http.MethodPost, "/views/price/rollback",
+			rollbackRequest{Version: 1, Reason: "a\x00b"}, "reason"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertBadRequest(t, s, tc.method, tc.path, tc.body, tc.wantMsg)
+		})
+	}
+}

@@ -263,7 +263,9 @@ unrecovered panic, which is why this package carries its own recovery
 middleware rather than chi's (chi's answers with a bare, bodiless 500). 4xx
 messages are written to be shown to a caller; 5xx is always the fixed string
 `internal server error`, with the real cause logged server-side, so a
-database outage or a leaked DSN can never surface in a response body.
+database outage or a leaked DSN can never surface in a response body. Values
+the database cannot hold — out-of-range integers, heights or view versions,
+malformed timestamps, NUL bytes — are a 400, not a 500.
 
 **`/query` is a hand-written recursive-descent parser** over exactly one
 statement shape — no `OR`, parens, `ORDER BY`, joins or aggregates — with

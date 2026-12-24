@@ -47,10 +47,10 @@ func (s *Server) ListEvents(w http.ResponseWriter, r *http.Request) {
 // orphaned at).
 func (s *Server) ListEventsAsOf(w http.ResponseWriter, r *http.Request) {
 	raw := chi.URLParam(r, "as_of_block")
-	block, err := strconv.ParseUint(raw, 10, 64)
+	block, err := strconv.ParseUint(raw, 10, 63) // block_number is a BIGINT
 	if err != nil {
 		s.writeError(w, http.StatusBadRequest,
-			"as_of_block must be a non-negative integer, got "+strconv.Quote(raw), nil)
+			"as_of_block must be an integer from 0 to 9223372036854775807, got "+strconv.Quote(raw), nil)
 		return
 	}
 
