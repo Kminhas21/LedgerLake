@@ -221,9 +221,9 @@ check and the write is structurally excluded rather than merely unlikely to be
 hit, and it re-counts afterwards and aborts if anything changed, because being
 silently *skipped* is not the same as being handled. This replaced a
 check-then-act version proven racy under `READ COMMITTED`. View rollout uses
-the same shape one layer up: read the status, decide legality, then `UPDATE
-... WHERE status = <what was read>`, with zero rows matched reported as
-`ErrLostRace` rather than clobbered.
+the same shape one layer up: read status and percentage, decide legality, then
+`UPDATE ... WHERE status = <read> AND rollout_pct = <read>`, with zero rows
+matched reported as `ErrLostRace` rather than clobbered.
 
 What is *not* here: multi-writer version-conflict detection on the commit
 log. `parent_version_id` is populated and walkable, but it is lineage, not
@@ -324,7 +324,9 @@ cmd/indexer  :9100   ledgerlake_reorgs_detected_total{depth_bucket=}   counter
 
 Four decisions worth naming. `ledgerlake_view_rollout_pct` is *absent* rather
 than zero once a version is rolled back — an absent series and a 0% rollout
-are different facts. Reorg counters are incremented only *after* the
+are different facts. It is read from `materialized_views` at scrape time, so
+every other registered version is reported, across restarts, with its stored
+percentage. Reorg counters are incremented only *after* the
 transaction commits, so a rolled-back write is never counted. A bind failure
 on `:9100` is logged loudly while ingestion continues: instrumentation never
 gains the power to stop the indexer. And
@@ -381,11 +383,15 @@ that still needed doing** — `IF NOT EXISTS` reporting success over a table
 with the wrong shape is exactly how a migrated-looking database turns out not
 to be one. `-v ON_ERROR_STOP=1` is not optional: without it `psql` exits 0
 even when a migration failed and rolled back. Both binaries then verify the
-schema at startup and refuse to run against a database missing a migration,
-naming the file to apply — because the failure that replaces is worse. A
-database missing `003` indexes happily until the first reorg that re-adopts an
-orphaned block, then halts with "reorg could not be persisted and cannot be
-replayed", pointing at the chain rather than at the migration nobody ran.
+schema at startup and refuse to run against a database missing a migration it
+needs (`001`–`004`), naming the file to apply — because the failure that
+replaces is worse. A database missing `003` indexes happily until the first
+reorg that re-adopts an orphaned block, then halts with "reorg could not be
+persisted and cannot be replayed", pointing at the chain rather than at the
+migration nobody ran. `005` is not checked: it only adds partial indexes over
+not-yet-finalized rows, so that promotion does not rescan finalized history.
+
+Each binary caps its database pool at 10 connections.
 
 ---
 

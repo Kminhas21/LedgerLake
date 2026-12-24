@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -172,4 +173,77 @@ func countTable(t *testing.T, s *Store, table string) int {
 	require.NoError(t, s.DB.QueryRowContext(context.Background(),
 		"SELECT count(*) FROM "+table).Scan(&n))
 	return n
+}
+
+func execMigration(t *testing.T, s *Store, name string) error {
+	t.Helper()
+	sqlText, err := os.ReadFile("../../migrations/" + name)
+	require.NoError(t, err)
+	// One dedicated connection: a failed script leaves its BEGIN open, and the
+	// ROLLBACK must reach that same session.
+	conn, err := s.DB.Conn(context.Background())
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.ExecContext(context.Background(), string(sqlText))
+	if err != nil {
+		_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+	}
+	return err
+}
+
+func promotionIndexes(t *testing.T, s *Store) []string {
+	t.Helper()
+	rows, err := s.DB.QueryContext(context.Background(), `
+		SELECT indexdef FROM pg_indexes
+		WHERE indexname IN ('idx_blocks_unfinalized', 'idx_swap_events_unfinalized')
+		ORDER BY indexname`)
+	require.NoError(t, err)
+	defer rows.Close()
+	var defs []string
+	for rows.Next() {
+		var def string
+		require.NoError(t, rows.Scan(&def))
+		defs = append(defs, def)
+	}
+	require.NoError(t, rows.Err())
+	return defs
+}
+
+func TestMigration005_IsReversibleAndReRunnable(t *testing.T) {
+	s := openTestStore(t)
+	t.Cleanup(func() { require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.up.sql")) })
+
+	for range 2 {
+		require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.down.sql"))
+		assert.Empty(t, promotionIndexes(t, s))
+	}
+	for range 2 {
+		require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.up.sql"))
+		assert.Equal(t, []string{
+			"CREATE INDEX idx_blocks_unfinalized ON public.blocks USING btree (block_number) WHERE (confidence <> 'finalized'::text)",
+			"CREATE INDEX idx_swap_events_unfinalized ON public.swap_events USING btree (block_number) WHERE (confidence <> 'finalized'::text)",
+		}, promotionIndexes(t, s))
+	}
+}
+
+// IF NOT EXISTS skips a same-named index of another shape; the postcondition
+// must not let that pass as migrated.
+func TestMigration005_PostconditionRejectsAWrongShapedIndex(t *testing.T) {
+	s := openTestStore(t)
+	t.Cleanup(func() {
+		require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.down.sql"))
+		require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.up.sql"))
+	})
+	for _, create := range []string{
+		"CREATE INDEX idx_swap_events_unfinalized ON swap_events(block_number)",
+		// Right columns and predicate, but it would reject a second swap in a block.
+		"CREATE UNIQUE INDEX idx_swap_events_unfinalized ON swap_events(block_number) WHERE confidence <> 'finalized'",
+	} {
+		require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.down.sql"))
+		_, err := s.DB.ExecContext(context.Background(), create)
+		require.NoError(t, err)
+
+		err = execMigration(t, s, "005_unfinalized_indexes.up.sql")
+		assert.ErrorContains(t, err, "migration 005 did not take effect", create)
+	}
 }

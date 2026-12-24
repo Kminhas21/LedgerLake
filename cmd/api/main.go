@@ -83,6 +83,10 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	if err := metrics.RegisterViewRolloutPct(api.DefaultMetricsRegistry, s.DB); err != nil {
+		return err
+	}
+
 	srv := api.NewServer(s.DB, logger)
 	logger.Info("api listening", "addr", addr)
 

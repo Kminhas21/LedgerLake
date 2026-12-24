@@ -38,7 +38,7 @@
 // to make is legal, and -- if so -- writes the new state, all inside one
 // transaction. The write is a compare-and-swap (views.CASStatus), not a
 // check-then-act pair of statements: the UPDATE's WHERE clause includes
-// the exact status this call read, so if another writer already changed
+// the exact status and percentage this call read, so if another writer changed
 // the row the UPDATE matches zero rows and that is reported back rather
 // than silently clobbering whatever the other writer just did. This
 // project already relearned that check-then-act is not safe under
@@ -180,8 +180,8 @@ var legalEdges = map[views.Status]map[views.Status]bool{
 // text.
 var ErrIllegalTransition = errors.New("control: illegal transition")
 
-// ErrLostRace is returned by Promote and Rollback when the row's status
-// changed between this call's read and its compare-and-swap write --
+// ErrLostRace is returned by Promote and Rollback when the row's status or
+// rollout percentage changed between this call's read and its compare-and-swap write --
 // another writer got there first. It is reported, not swallowed: a caller
 // that only checks `err != nil` still sees a failure and never comes away
 // believing its transition took effect when it did not.
@@ -240,7 +240,7 @@ func Transition(from, to views.Status, pct int) error {
 // Promote reads a view version's current status and rollout percentage,
 // decides whether advancing to `pct` is legal, and -- if so -- writes it,
 // all inside the caller's transaction, guarded by a compare-and-swap on
-// the status this call read (views.CASStatus). The target status is
+// the status and percentage this call read (views.CASStatus). The target status is
 // always derived from `pct` itself via views.StatusForPct, the same
 // function Promote in internal/views (the thin writer this wraps) and
 // Register use -- there is exactly one place in this codebase that maps a
@@ -288,7 +288,7 @@ func Promote(ctx context.Context, tx *sql.Tx, viewName string, version int, pct 
 		return fmt.Errorf("control: promote %s v%d: %w", viewName, version, err)
 	}
 
-	ok, err := views.CASStatus(ctx, tx, viewName, version, from, to, pct, sql.NullString{})
+	ok, err := views.CASStatus(ctx, tx, viewName, version, from, to, curPct, pct, sql.NullString{})
 	if err != nil {
 		return fmt.Errorf("control: promote %s v%d: %w", viewName, version, err)
 	}
@@ -325,7 +325,7 @@ func Rollback(ctx context.Context, tx *sql.Tx, viewName string, version int, rea
 		return fmt.Errorf("control: rollback %s v%d: %w", viewName, version, err)
 	}
 
-	ok, err := views.CASStatus(ctx, tx, viewName, version, from, views.StatusRolledBack, curPct,
+	ok, err := views.CASStatus(ctx, tx, viewName, version, from, views.StatusRolledBack, curPct, curPct,
 		sql.NullString{String: reason, Valid: true})
 	if err != nil {
 		return fmt.Errorf("control: rollback %s v%d: %w", viewName, version, err)

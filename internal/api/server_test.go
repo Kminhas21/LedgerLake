@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -36,19 +37,20 @@ func TestHealth_ReturnsOKWithoutTouchingTheDatabase(t *testing.T) {
 // TestMetricsRoute_ServesPrometheusExposition proves NewServer's router
 // actually exposes /metrics (this task's requirement that cmd/api's
 // existing router, not a second listener, carries it) and that it reflects
-// DefaultMetricsRegistry -- the registry Server.Metrics and
-// RegisterCommitLogSize both write into in production -- rather than an
+// DefaultMetricsRegistry -- the registry cmd/api
+// registers its collectors against in production -- rather than an
 // unrelated or empty gatherer wired in by mistake.
 func TestMetricsRoute_ServesPrometheusExposition(t *testing.T) {
-	DefaultMetrics.ViewRolloutPct.WithLabelValues("test_metrics_route", "1").Set(42)
-	t.Cleanup(func() { DefaultMetrics.ViewRolloutPct.DeleteLabelValues("test_metrics_route", "1") })
+	g := prometheus.NewGauge(prometheus.GaugeOpts{Name: "test_metrics_route", Help: "test"})
+	g.Set(42)
+	require.NoError(t, DefaultMetricsRegistry.Register(g))
+	t.Cleanup(func() { DefaultMetricsRegistry.Unregister(g) })
 
 	s := NewServer(nil, nil)
 	rec := doRequest(s, http.MethodGet, "/metrics", nil)
 
 	require.Equal(t, http.StatusOK, rec.Code)
-	assert.Contains(t, rec.Body.String(),
-		`ledgerlake_view_rollout_pct{version="1",view_name="test_metrics_route"} 42`)
+	assert.Contains(t, rec.Body.String(), "test_metrics_route 42")
 }
 
 // TestUnknownRoute_Returns404 pins that this router does not silently
