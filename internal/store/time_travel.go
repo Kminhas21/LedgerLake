@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"fmt"
+
+	"miniedge/blockchain/internal/query"
 )
 
 // TableAsOfBlock answers "what does the canonical chain look like, right
@@ -34,6 +36,9 @@ import (
 // belonged to, or how a count splits across heights. status is the only
 // place that per-row fact is actually recorded, so it is the only place a
 // correct answer can come from.
+//
+// More than query.MaxRows matching rows is query.ErrTooManyRows, never a
+// truncated result.
 func (s *Store) TableAsOfBlock(ctx context.Context, table string, block uint64) ([]map[string]interface{}, error) {
 	if table != "swap_events" {
 		return nil, fmt.Errorf("store: time travel not supported for table %q", table)
@@ -45,7 +50,8 @@ func (s *Store) TableAsOfBlock(ctx context.Context, table string, block uint64) 
 		FROM swap_events
 		WHERE status = 'canonical' AND block_number <= $1
 		ORDER BY block_number, log_index
-	`, block)
+		LIMIT $2
+	`, block, query.MaxRows+1)
 	if err != nil {
 		return nil, fmt.Errorf("store: as-of block %d: %w", block, err)
 	}
@@ -71,6 +77,9 @@ func (s *Store) TableAsOfBlock(ctx context.Context, table string, block uint64) 
 			m[c] = vals[i]
 		}
 		out = append(out, m)
+		if len(out) > query.MaxRows {
+			return nil, fmt.Errorf("store: as-of block %d: %w", block, query.ErrTooManyRows)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("store: as-of block %d: %w", block, err)

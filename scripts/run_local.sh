@@ -39,13 +39,16 @@ fi
 # Exported (not just sourced) so migrate.sh, invoked as a separate process
 # below, sees the same values without this script having to pass them
 # explicitly -- and so DATABASE_URL is available for the "Ready" message at
-# the end.
+# the end. A DATABASE_URL the caller already exported wins over .env's, the
+# same rule migrate.sh follows.
+caller_database_url="${DATABASE_URL:-}"
 set -a
 # shellcheck disable=SC1091
 source .env
 set +a
+DATABASE_URL="${caller_database_url:-${DATABASE_URL:-}}"
 
-: "${DATABASE_URL:?DATABASE_URL missing from .env -- .env.example should have set it; did something delete the line?}"
+: "${DATABASE_URL:?DATABASE_URL is not set and .env has none -- .env.example should have set it; did something delete the line?}"
 
 # --- bring up postgres ---------------------------------------------------
 #
@@ -60,7 +63,8 @@ set +a
 # docker-compose.yml pins the postgres service to container_name
 # ledgerlake-postgres, which is *also* the name of this project's real,
 # already-existing dev database on any machine that's run this project
-# before -- the one every test in this repo talks to, holding real data.
+# before -- the one holding real indexed data, next to the separate
+# ledger_test database the test suite uses.
 # If that container is already running (the common case after the first
 # run) and this script still asked compose to bring up "postgres", compose
 # would try to *create* a second container with the exact same name and
@@ -165,7 +169,7 @@ cat <<EOF
 Ready.
 
 The database is up and migrated:
-  - Postgres:    localhost:5432  (from .env: ${redacted_dsn})
+  - Postgres:    localhost:5432  (DATABASE_URL: ${redacted_dsn})
 EOF
 
 if [ "${monitoring_ok}" = true ]; then
@@ -192,8 +196,11 @@ This script only started infrastructure. The Go binaries run on the host,
 not in a container, for local dev -- the Dockerfile at the repo root exists
 only for deploy/k3s/. To actually run something:
 
-  Run the test suite:
-    export TEST_DATABASE_URL="\$DATABASE_URL"   # the DSN from your .env
+  Run the test suite. Tests truncate tables, so they use their own database
+  and refuse any name not ending in _test. Create it once, then migrate it:
+    docker exec ${PG_CONTAINER} createdb -U ledger ledger_test
+    export TEST_DATABASE_URL="postgres://ledger:ledger@localhost:5432/ledger_test?sslmode=disable"
+    DATABASE_URL="\$TEST_DATABASE_URL" ./scripts/migrate.sh
     go test -p 1 ./...
 
   Start the API (needs only DATABASE_URL, already in .env):

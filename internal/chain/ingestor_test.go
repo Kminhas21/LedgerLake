@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -31,12 +33,14 @@ type fakeRPCClient struct {
 	chainIDErr error
 
 	subscribeErr error
+	subscribes   atomic.Int32
 	blocksCh     chan *Block
 	subErrCh     chan error
 
 	blocksByNumber map[uint64]*Block
 	logsByBlock    map[uint64][]Log
 	logsErr        error
+	strayLogs      []Log // returned for any hash, like a confused backend
 }
 
 func newFakeRPCClient() *fakeRPCClient {
@@ -54,6 +58,7 @@ func (f *fakeRPCClient) ChainID(ctx context.Context) (uint64, error) {
 }
 
 func (f *fakeRPCClient) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, error) {
+	f.subscribes.Add(1)
 	if f.subscribeErr != nil {
 		return nil, f.subscribeErr
 	}
@@ -70,15 +75,19 @@ func (f *fakeRPCClient) BlockByNumber(ctx context.Context, n uint64) (*Block, er
 	return b, nil
 }
 
-func (f *fakeRPCClient) Logs(ctx context.Context, fromBlock, toBlock uint64, addr string) ([]Log, error) {
+func (f *fakeRPCClient) Logs(ctx context.Context, blockHash, addr string) ([]Log, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.logsErr != nil {
 		return nil, f.logsErr
 	}
-	var out []Log
-	for n := fromBlock; n <= toBlock; n++ {
-		out = append(out, f.logsByBlock[n]...)
+	out := append([]Log(nil), f.strayLogs...)
+	for _, logs := range f.logsByBlock {
+		for _, l := range logs {
+			if l.BlockHash == blockHash {
+				out = append(out, l)
+			}
+		}
 	}
 	return out, nil
 }
@@ -810,10 +819,20 @@ func TestIngestionLag_ComputesBlocksBehindHead(t *testing.T) {
 	}
 }
 
+type hookSink struct {
+	*fakeSink
+	hook func(*Block)
+}
+
+func (s *hookSink) OnBlock(ctx context.Context, b *Block, logs []Log) error {
+	s.hook(b)
+	return s.fakeSink.OnBlock(ctx, b, logs)
+}
+
 // TestIngestor_ProcessBlock_SetsIngestionLagGauge drives processBlock (not
-// just the pure helper above) to prove the wiring: the gauge reflects, as
-// of the arriving head, how many blocks are still pending *ahead of* that
-// head -- so a head arriving after a real gap reports the width of the gap
+// just the pure helper above) to prove the wiring: the gauge reflects how many
+// blocks are still pending *ahead of* the newest head -- so while a head
+// arriving after a real gap is backfilled it reports the width of the gap
 // excluding the head itself, and both the very first head (a cold start)
 // and every ordinary, ungapped head afterward report the healthy baseline
 // of 0 -- not "0 only sometimes, 1 the rest of the time", which is what an
@@ -835,13 +854,19 @@ func TestIngestor_ProcessBlock_SetsIngestionLagGauge(t *testing.T) {
 	for n := uint64(2); n <= 9; n++ {
 		client.addBlock(&Block{Number: n, Hash: fmt.Sprintf("0xb%d", n), ParentHash: fmt.Sprintf("0xb%d", n-1)})
 	}
+	var atFirstDispatch float64
+	ing.sink = &hookSink{fakeSink: sink, hook: func(b *Block) {
+		if b.Number == 2 {
+			atFirstDispatch = testutil.ToFloat64(m.IngestionLag)
+		}
+	}}
 	// The cursor sits at 1; head 10 arrives directly (an 8-block gap --
 	// heights 2..9 -- the normal aftermath of a dropped WebSocket
 	// subscription; head 10 itself is not counted as part of the gap).
 	require.NoError(t, ing.processBlock(context.Background(),
 		&Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9", Timestamp: time.Now()}))
-	assert.Equal(t, float64(8), testutil.ToFloat64(m.IngestionLag),
-		"must report the gap as it stood when this head arrived, not the 0 this same call ends at")
+	assert.Equal(t, float64(8), atFirstDispatch, "the whole gap is pending when the backfill starts")
+	assert.Equal(t, float64(0), testutil.ToFloat64(m.IngestionLag), "and none of it once the backfill is done")
 
 	// The backfill above already caught the cursor up to 10 (dispatchBlock
 	// advances i.lastBlock as it goes), so the very next, ordinary head --
@@ -946,6 +971,7 @@ func TestIngestor_Run_ReconnectsOnSubscriptionError(t *testing.T) {
 
 	// Immediately kill the first subscription.
 	client.subErrCh <- errors.New("connection dropped")
+	require.Eventually(t, func() bool { return client.subscribes.Load() == 2 }, time.Second, time.Millisecond)
 
 	// After reconnecting, the ingestor should still be receiving blocks
 	// on the same fake channel (SubscribeNewHeads returns a fresh
@@ -970,4 +996,227 @@ func TestIngestor_Run_ReconnectsOnSubscriptionError(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Run did not return after context cancel")
 	}
+}
+
+// A log that is not this block's (or that the node has dropped) must not reach
+// the sink, and must leave the height pending for the next head.
+func TestIngestor_RejectsForeignAndRemovedLogs(t *testing.T) {
+	for name, stray := range map[string]Log{
+		"other block": {BlockNumber: 11, BlockHash: "0xb11-other"},
+		"removed":     {BlockNumber: 11, BlockHash: "0xb11", Removed: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newFakeRPCClient()
+			sink := &fakeSink{}
+			ing := NewIngestor(client, sink, "0xpool", testLogger())
+			ing.SeedCursor(10)
+			b11 := &Block{Number: 11, Hash: "0xb11", ParentHash: "0xb10"}
+			client.addBlock(b11)
+			client.strayLogs = []Log{stray}
+
+			err := ing.processBlock(context.Background(), b11)
+			require.Error(t, err)
+			assert.NotErrorIs(t, err, ErrPipelineHalted)
+			blocks, logs, _ := sink.snapshot()
+			assert.Empty(t, blocks)
+			assert.Empty(t, logs)
+
+			client.strayLogs = nil
+			require.NoError(t, ing.processBlock(context.Background(), &Block{Number: 12, Hash: "0xb12", ParentHash: "0xb11"}))
+			blocks, _, _ = sink.snapshot()
+			require.Len(t, blocks, 2, "the cursor must not have advanced past 11")
+			assert.Equal(t, uint64(11), blocks[0].Number)
+		})
+	}
+}
+
+// runIngestor runs ing until the test ends.
+func runIngestor(t *testing.T, ing *Ingestor) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = ing.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+}
+
+func TestIngestor_Run_ResubscribesWhenHeadsStop(t *testing.T) {
+	client := newFakeRPCClient()
+	ing := NewIngestor(client, &fakeSink{}, "0xpool", testLogger())
+	ing.headTimeout, ing.reconnectDelay = 50*time.Millisecond, time.Millisecond
+	runIngestor(t, ing)
+
+	assert.Eventually(t, func() bool { return client.subscribes.Load() >= 2 }, 2*time.Second, 10*time.Millisecond)
+}
+
+type slowSink struct {
+	fakeSink
+	delay time.Duration
+}
+
+func (s *slowSink) OnBlock(ctx context.Context, b *Block, logs []Log) error {
+	time.Sleep(s.delay)
+	return s.fakeSink.OnBlock(ctx, b, logs)
+}
+
+// The timeout measures silence from the node, not our own processing time.
+func TestIngestor_Run_ProcessingTimeIsNotIdleTime(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &slowSink{delay: 500 * time.Millisecond}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+	ing.headTimeout, ing.reconnectDelay = 300*time.Millisecond, time.Millisecond
+	client.blocksCh <- &Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9"}
+	runIngestor(t, ing)
+
+	require.Eventually(t, func() bool { b, _, _ := sink.snapshot(); return len(b) == 1 }, 2*time.Second, 5*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, int32(1), client.subscribes.Load())
+}
+
+func TestIngestor_Run_RecordsWhenTheLastHeadArrived(t *testing.T) {
+	client := newFakeRPCClient()
+	ing := NewIngestor(client, &fakeSink{}, "0xpool", testLogger())
+	m := metrics.NewIndexerMetrics(prometheus.NewRegistry())
+	ing.SetMetrics(m)
+	before := float64(time.Now().Unix())
+	client.blocksCh <- &Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9"}
+	runIngestor(t, ing)
+
+	assert.Eventually(t, func() bool { return testutil.ToFloat64(m.LastHeadTimestamp) >= before }, 2*time.Second, 5*time.Millisecond)
+}
+
+// A silent node also ignores eth_unsubscribe, which go-ethereum waits 10s for.
+func TestIngestor_Run_ShutdownDoesNotWaitForASilentNode(t *testing.T) {
+	ws, err := rpc.DialWebsocket(context.Background(), silentWS(t, true), "")
+	require.NoError(t, err)
+	defer ws.Close()
+	client := &subscribeOnly{fakeRPCClient: newFakeRPCClient(), client: &Client{ws: ws}}
+	ing := NewIngestor(client, &fakeSink{}, "0xpool", testLogger())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ing.Run(ctx) }()
+	require.Eventually(t, func() bool { return client.subscribes.Load() == 1 }, 2*time.Second, 5*time.Millisecond)
+	time.Sleep(100 * time.Millisecond) // let the subscribe reply land
+	cancel()
+
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return promptly")
+	}
+}
+
+// A stalled subscription is dropped the same way: the node that went silent is
+// the one Unsubscribe would wait for.
+func TestIngestor_Run_StallDoesNotWaitForASilentNode(t *testing.T) {
+	ws, err := rpc.DialWebsocket(context.Background(), silentWS(t, true), "")
+	require.NoError(t, err)
+	defer ws.Close()
+	client := &subscribeOnly{fakeRPCClient: newFakeRPCClient(), client: &Client{ws: ws}}
+	ing := NewIngestor(client, &fakeSink{}, "0xpool", testLogger())
+	ing.headTimeout = 50 * time.Millisecond
+
+	done := make(chan error, 1)
+	go func() { done <- ing.runOnce(context.Background()) }()
+	select {
+	case err := <-done:
+		assert.ErrorContains(t, err, "no head for")
+	case <-time.After(2 * time.Second):
+		t.Fatal("a stalled subscription was not dropped promptly")
+	}
+}
+
+// Heads that arrive while a long backfill holds the ingestor up still count as
+// arriving, however many of them queue behind it.
+func TestIngestor_Run_RecordsHeadsThatArriveDuringABackfill(t *testing.T) {
+	client := newFakeRPCClient()
+	entered, release := make(chan struct{}), make(chan struct{})
+	sink := &blockingSink{entered: entered, release: release}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+	m := metrics.NewIndexerMetrics(prometheus.NewRegistry())
+	ing.SetMetrics(m)
+	runIngestor(t, ing)
+	t.Cleanup(func() { close(release) }) // runs before runIngestor's cleanup
+
+	client.blocksCh <- &Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9"}
+	<-entered
+	for n := uint64(11); n < 60; n++ { // more than every channel in between holds
+		select {
+		case client.blocksCh <- &Block{Number: n}:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("head %d was not taken off the subscription", n)
+		}
+	}
+	m.LastHeadTimestamp.Set(0)
+	client.blocksCh <- &Block{Number: 60}
+	assert.Eventually(t, func() bool { return testutil.ToFloat64(m.LastHeadTimestamp) > 0 }, 2*time.Second, 5*time.Millisecond)
+}
+
+// blockingSink reports its first block on entered, then blocks until release.
+type blockingSink struct {
+	fakeSink
+	entered, release chan struct{}
+	once             sync.Once
+}
+
+func (s *blockingSink) OnBlock(ctx context.Context, b *Block, logs []Log) error {
+	s.once.Do(func() { close(s.entered) })
+	<-s.release
+	return s.fakeSink.OnBlock(ctx, b, logs)
+}
+
+// subscribeOnly is the fake node with a real websocket subscription.
+type subscribeOnly struct {
+	*fakeRPCClient
+	client *Client
+}
+
+func (s *subscribeOnly) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, error) {
+	defer s.subscribes.Add(1)
+	return s.client.SubscribeNewHeads(ctx)
+}
+
+// gatedSink holds every dispatch until release is closed.
+type gatedSink struct {
+	fakeSink
+	release chan struct{}
+}
+
+func (s *gatedSink) OnBlock(ctx context.Context, b *Block, logs []Log) error {
+	<-s.release
+	return s.fakeSink.OnBlock(ctx, b, logs)
+}
+
+// Queued heads are processed one at a time, each one past the cursor, so lag
+// has to be measured against the newest head received, not the one in hand.
+func TestIngestor_Run_LagCountsQueuedHeads(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &gatedSink{release: make(chan struct{})}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+	m := metrics.NewIndexerMetrics(prometheus.NewRegistry())
+	ing.SetMetrics(m)
+	ing.SeedCursor(10)
+	for n := 11; n <= 15; n++ {
+		client.blocksCh <- &Block{Number: uint64(n), Hash: fmt.Sprintf("0xb%d", n)}
+	}
+	runIngestor(t, ing)
+	release := sync.OnceFunc(func() { close(sink.release) })
+	t.Cleanup(release) // runs before the ingestor is stopped
+
+	lag := func() float64 { return testutil.ToFloat64(m.IngestionLag) }
+	assert.Eventually(t, func() bool { return lag() == 4 }, 2*time.Second, 5*time.Millisecond,
+		"newest head 15, cursor 10: 11..14 are pending before it")
+	release()
+	assert.Eventually(t, func() bool { b, _, _ := sink.snapshot(); return len(b) == 5 && lag() == 0 },
+		2*time.Second, 5*time.Millisecond)
+}
+
+func TestIngestor_RewindTo_ShowsInLagAtOnce(t *testing.T) {
+	ing := NewIngestor(newFakeRPCClient(), &fakeSink{}, "0xpool", testLogger())
+	m := metrics.NewIndexerMetrics(prometheus.NewRegistry())
+	ing.SetMetrics(m)
+	require.NoError(t, ing.processBlock(context.Background(), &Block{Number: 20, Hash: "0xb20"}))
+
+	ing.RewindTo(15)
+
+	assert.Equal(t, float64(4), testutil.ToFloat64(m.IngestionLag))
 }

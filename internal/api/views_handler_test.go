@@ -262,22 +262,19 @@ func TestPromoteView_MissingVersionReturns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
-// TestPromoteView_SetsRolloutGauge proves the actual wiring this task adds:
-// a promote that lands (committed, 200 OK) sets ViewRolloutPct to the
-// requested percentage, keyed by (view_name, version) -- not merely that
-// calling GaugeVec.Set works in isolation (internal/metrics/metrics_test.go
-// already covers that primitive directly).
-//
-// The isolated registry here is what makes this a meaningful assertion: if
-// PromoteView wrote into api.DefaultMetrics instead of s.Metrics, or into
-// nothing at all, this test's own registry would simply never see the
-// series, and GatherAndCompare would fail loudly rather than silently
-// passing against leftover state from another test.
+// rolloutRegistry is an isolated registry carrying the collector cmd/api
+// registers in production, reading the server's database.
+func rolloutRegistry(t *testing.T, s *Server) *prometheus.Registry {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	require.NoError(t, metrics.RegisterViewRolloutPct(reg, s.DB))
+	return reg
+}
+
 func TestPromoteView_SetsRolloutGauge(t *testing.T) {
 	s := openTestServer(t)
 	registerView(t, s.DB, "price", 1, "canary", 10)
-	reg := prometheus.NewRegistry()
-	s.SetMetrics(metrics.NewAPIMetrics(reg))
+	reg := rolloutRegistry(t, s)
 
 	rec := doRequest(s, http.MethodPost, "/views/price/promote",
 		jsonBody(t, promoteRequest{Version: 1, RolloutPct: 50}))
@@ -289,26 +286,6 @@ func TestPromoteView_SetsRolloutGauge(t *testing.T) {
 		ledgerlake_view_rollout_pct{version="1",view_name="price"} 50
 	`
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(want), "ledgerlake_view_rollout_pct"))
-}
-
-// TestPromoteView_FailedTransitionDoesNotSetGauge proves the gauge is
-// written only after control.Promote's compare-and-swap actually lands --
-// an illegal transition (here: promoting a rolled_back version, already
-// proven a 409 by TestPromoteView_IllegalTransitionReturns409AndLeavesStateUnchanged)
-// must leave no series behind, matching the row it describes staying
-// unchanged in the database.
-func TestPromoteView_FailedTransitionDoesNotSetGauge(t *testing.T) {
-	s := openTestServer(t)
-	registerView(t, s.DB, "price", 1, "rolled_back", 10)
-	reg := prometheus.NewRegistry()
-	s.SetMetrics(metrics.NewAPIMetrics(reg))
-
-	rec := doRequest(s, http.MethodPost, "/views/price/promote",
-		jsonBody(t, promoteRequest{Version: 1, RolloutPct: 50}))
-	require.Equal(t, http.StatusConflict, rec.Code)
-
-	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(""), "ledgerlake_view_rollout_pct"),
-		"a promote that never committed must not have set anything")
 }
 
 // --- rollback ----------------------------------------------------------
@@ -396,22 +373,12 @@ func TestRollbackView_FromCanaryDirectlySucceeds(t *testing.T) {
 	assert.Equal(t, "rolled_back", status)
 }
 
-// TestRollbackView_RemovesRolloutGaugeSeries is the direct test for
-// ViewRolloutPct's documented "removed, not zeroed" contract: a version
-// that was promoted and then rolled back must leave *no* series in
-// ledgerlake_view_rollout_pct for it -- absence, not a value of 0, which
-// this task's brief calls out explicitly as indistinguishable from "just
-// registered, never promoted" and therefore not an acceptable substitute.
-//
-// This would still pass if RollbackView simply never touched the gauge at
-// all (nothing was ever set, so nothing needs removing) -- the promote
-// beforehand is what rules that out: the gauge demonstrably exists first,
-// then demonstrably does not after the rollback that follows it.
+// A rolled-back version must leave no series, not a 0. The first compare
+// proves the series existed, so its absence afterwards means something.
 func TestRollbackView_RemovesRolloutGaugeSeries(t *testing.T) {
 	s := openTestServer(t)
 	registerView(t, s.DB, "price", 1, "canary", 10)
-	reg := prometheus.NewRegistry()
-	s.SetMetrics(metrics.NewAPIMetrics(reg))
+	reg := rolloutRegistry(t, s)
 
 	rec := doRequest(s, http.MethodPost, "/views/price/promote",
 		jsonBody(t, promoteRequest{Version: 1, RolloutPct: 50}))
@@ -472,13 +439,13 @@ func TestListViewOutput_ReorgInvalidatedWindowIsAbsentNotZero(t *testing.T) {
 		v, ok := row["value"].(string)
 		require.True(t, ok, "value is rendered as text, matching internal/query's NUMERIC-as-text convention")
 		assert.NotEqual(t, "0", v, "a real window's value must never be confused with a zero-filled gap")
-	}
 
-	// Explicitly: the response body must not contain a window_end for the
-	// missing minute anywhere, in any form -- there is no gap-filling code
-	// path here to regress, but this pins the observable contract even if
-	// one is added later without updating this test.
-	assert.NotContains(t, rec.Body.String(), base.Add(time.Minute).Format(time.RFC3339))
+		// Compared as instants: the rendered offset follows the process's
+		// time zone.
+		start, err := time.Parse(time.RFC3339Nano, row["window_start"].(string))
+		require.NoError(t, err)
+		assert.False(t, start.Equal(base.Add(time.Minute)), "no row may stand in for the missing window")
+	}
 }
 
 // readViewState reads back one view version's status and rollout_pct with

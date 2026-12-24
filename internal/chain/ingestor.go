@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"miniedge/blockchain/internal/metrics"
@@ -14,6 +15,10 @@ import (
 // WebSocket subscription drops, so a flapping connection doesn't spin the
 // CPU in a tight resubscribe loop.
 const defaultReconnectDelay = 5 * time.Second
+
+// defaultHeadTimeout is how long a subscription may go without a head before
+// it counts as stalled. Base mines one every two seconds.
+const defaultHeadTimeout = 60 * time.Second
 
 // ReorgEvent describes a detected chain reorganization: the tip we thought
 // was canonical got replaced by a different block.
@@ -76,7 +81,7 @@ type RPCClient interface {
 	ChainID(ctx context.Context) (uint64, error)
 	SubscribeNewHeads(ctx context.Context) (*HeadSubscription, error)
 	BlockByNumber(ctx context.Context, n uint64) (*Block, error)
-	Logs(ctx context.Context, fromBlock, toBlock uint64, addr string) ([]Log, error)
+	Logs(ctx context.Context, blockHash, addr string) ([]Log, error)
 }
 
 var _ RPCClient = (*Client)(nil)
@@ -90,6 +95,9 @@ type Ingestor struct {
 	logger   *slog.Logger
 
 	reconnectDelay time.Duration
+	// headTimeout is how long a subscription may deliver nothing before it
+	// is dropped. Zero is not valid; NewIngestor sets it.
+	headTimeout time.Duration
 
 	// lastBlock is the height of the most recently dispatched block, used
 	// to detect gaps that need backfilling (see processBlock). It is
@@ -106,6 +114,13 @@ type Ingestor struct {
 	// rewind on the spot.
 	rewindTarget uint64
 	hasRewind    bool
+
+	// newestHead and lagCursor are the two ends of IngestionLag. They have
+	// their own lock because receiveHeads learns of new heads while
+	// processBlock is still busy with older ones.
+	lagMu      sync.Mutex
+	newestHead uint64
+	lagCursor  uint64
 
 	// metrics is where IngestionLag and ConsecutiveFailures are set as new
 	// heads arrive (see processBlock). Nil until a caller sets it with
@@ -134,6 +149,7 @@ func NewIngestor(client RPCClient, sink EventSink, poolAddr string, logger *slog
 		poolAddr:       poolAddr,
 		logger:         logger,
 		reconnectDelay: defaultReconnectDelay,
+		headTimeout:    defaultHeadTimeout,
 	}
 }
 
@@ -171,6 +187,7 @@ func NewIngestor(client RPCClient, sink EventSink, poolAddr string, logger *slog
 func (i *Ingestor) RewindTo(n uint64) {
 	if !i.hasRewind || n < i.rewindTarget {
 		i.rewindTarget, i.hasRewind = n, true
+		i.noteCursor()
 	}
 }
 
@@ -192,11 +209,41 @@ func (i *Ingestor) RewindTo(n uint64) {
 func (i *Ingestor) SeedCursor(n uint64) {
 	i.lastBlock = n
 	i.hasRewind = false
+	i.noteCursor()
+}
+
+// noteHead records a received head. The highest one counts, so a repeated or
+// late head cannot hide a backlog.
+func (i *Ingestor) noteHead(n uint64) {
+	i.lagMu.Lock()
+	defer i.lagMu.Unlock()
+	i.newestHead = max(i.newestHead, n)
+	i.setLag()
+}
+
+// noteCursor records how far ingestion has got, counting a pending rewind as
+// already applied. Only the processing goroutine may call it.
+func (i *Ingestor) noteCursor() {
+	cursor := i.lastBlock
+	if i.hasRewind {
+		cursor = min(cursor, i.rewindTarget)
+	}
+	i.lagMu.Lock()
+	defer i.lagMu.Unlock()
+	i.lagCursor = cursor
+	i.setLag()
+}
+
+// setLag updates the gauge. The caller holds lagMu.
+func (i *Ingestor) setLag() {
+	if i.metrics != nil {
+		i.metrics.IngestionLag.Set(float64(ingestionLag(i.lagCursor, i.newestHead)))
+	}
 }
 
 // SetMetrics wires m into the ingestor so IngestionLag reflects how many
-// blocks are still pending *behind* each arriving head — the backlog
-// between the cursor and the head, not anything in front of it. See
+// blocks are still pending between the cursor and the newest head received,
+// updated as heads arrive and as blocks are ingested. See
 // ingestionLag below for the exact boundary and why head itself is
 // excluded; that comment is authoritative. cmd/indexer's
 // main() calls this once, with chain.DefaultMetrics; a test that wants to
@@ -207,11 +254,11 @@ func (i *Ingestor) SetMetrics(m *metrics.IndexerMetrics) {
 }
 
 // ingestionLag reports how many blocks are strictly pending between the
-// ingestor's cursor (last) and an arriving head, not counting head itself,
-// before this call starts backfilling toward it.
+// ingestor's cursor (last) and the newest head received, not counting that
+// head itself.
 //
-// head itself is deliberately excluded from the count. head is the block
-// this very call is about to process, not backlog sitting in front of it —
+// head itself is deliberately excluded from the count. It is the block that is
+// due next when nothing is behind, not backlog sitting in front of it —
 // and excluding it is what makes 0 the reading an ordinary, healthy head
 // produces: on Base's normal single-block cadence, head is exactly
 // last+1, which has no blocks strictly between them. Counting head as lag
@@ -295,25 +342,37 @@ func (i *Ingestor) Run(ctx context.Context) error {
 	}
 }
 
-// runOnce holds a single newHeads subscription open until it fails or ctx
-// is cancelled, dispatching every header it receives.
+// runOnce holds a single newHeads subscription open until it fails, goes
+// headTimeout without a head, or ctx is cancelled, dispatching every header it
+// receives.
 func (i *Ingestor) runOnce(ctx context.Context) error {
 	sub, err := i.client.SubscribeNewHeads(ctx)
 	if err != nil {
 		return fmt.Errorf("ingestor: subscribe: %w", err)
 	}
-	defer sub.Unsubscribe()
+	// Not waited for: Unsubscribe blocks (up to 10s) on the node's answer,
+	// which a silent node never sends, and that would hold up both the
+	// resubscribe and a shutdown.
+	defer func() { go sub.Unsubscribe() }()
+
+	heads, stop := i.receiveHeads(sub.Blocks)
+	defer stop()
+
+	idle := time.NewTimer(i.headTimeout)
+	defer idle.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-idle.C:
+			return fmt.Errorf("ingestor: no head for %s", i.headTimeout)
 		case err, ok := <-sub.Err():
 			if !ok || err == nil {
 				return fmt.Errorf("ingestor: subscription closed")
 			}
 			return fmt.Errorf("ingestor: subscription error: %w", err)
-		case b, ok := <-sub.Blocks:
+		case b, ok := <-heads:
 			if !ok {
 				return fmt.Errorf("ingestor: subscription closed")
 			}
@@ -326,6 +385,51 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 				// height is still pending.
 				i.logger.Error("ingestor: process block", "err", err, "block", b.Number)
 			}
+			// Restarted only now, so time spent processing is not idle time.
+			idle.Reset(i.headTimeout)
+		}
+	}
+}
+
+// receiveHeads forwards heads from in, recording when each one arrives. It
+// queues them itself because processBlock can be busy with a backfill for far
+// longer than a channel buffer lasts, and heads stuck upstream would look like
+// heads that stopped. The returned channel closes when in does; stop ends the
+// forwarding and returns once it has ended.
+//
+// shortcut: the queue is unbounded (about 250 bytes a head, roughly 10MB a day
+// at one head every two seconds), cap it if a backfill can outlast days of heads.
+func (i *Ingestor) receiveHeads(in <-chan *Block) (heads <-chan *Block, stop func()) {
+	out, quit := make(chan *Block), make(chan struct{})
+	go func() {
+		defer close(out)
+		var queue []*Block
+		for {
+			var next *Block
+			var send chan<- *Block // nil, so never ready, while the queue is empty
+			if len(queue) > 0 {
+				next, send = queue[0], out
+			}
+			select {
+			case <-quit:
+				return
+			case send <- next:
+				queue = queue[1:]
+			case b, ok := <-in:
+				if !ok {
+					return
+				}
+				if i.metrics != nil {
+					i.metrics.LastHeadTimestamp.SetToCurrentTime()
+				}
+				i.noteHead(b.Number)
+				queue = append(queue, b)
+			}
+		}
+	}()
+	return out, func() {
+		close(quit)
+		for range out {
 		}
 	}
 }
@@ -391,15 +495,7 @@ func (i *Ingestor) processBlock(ctx context.Context, b *Block) (err error) {
 		}
 	}()
 
-	// Recorded before anything else in this call touches i.lastBlock: b is
-	// the most recently received chain head (see IngestionLag's doc comment
-	// in internal/metrics), and i.lastBlock here is the cursor's value
-	// exactly as it stood before this call started doing anything about the
-	// gap between them — which is the question IngestionLag exists to
-	// answer, not "how far behind was the cursor after this call caught up".
-	if i.metrics != nil {
-		i.metrics.IngestionLag.Set(float64(ingestionLag(i.lastBlock, b.Number)))
-	}
+	i.noteHead(b.Number) // receiveHeads already has; direct callers have not
 
 	// Take the pending rewind now rather than clearing it at the end.
 	//
@@ -495,16 +591,17 @@ func (i *Ingestor) restoreRewind(had bool, target uint64) {
 // than being dropped. That is deliberate: a loud, visible stall is
 // recoverable by a human, and silent data loss is not.
 func (i *Ingestor) dispatchBlock(ctx context.Context, b *Block) error {
-	// fromBlock == toBlock deliberately: Alchemy's free tier caps
-	// eth_getLogs at a 10-block range (error -32600), and Client.Logs does
-	// not know which tier is behind it. Fetching one block at a time keeps
-	// every caller free-tier-safe without either side having to track a
-	// provider's limits. Widening this to a real range for backfill speed
-	// would work fine in testing and then fail on the first gap wider than
-	// 10 blocks.
-	logs, err := i.client.Logs(ctx, b.Number, b.Number, i.poolAddr)
+	logs, err := i.client.Logs(ctx, b.Hash, i.poolAddr)
 	if err != nil {
 		return fmt.Errorf("getLogs %d: %w", b.Number, err)
+	}
+	// Checked here so nothing downstream ever sees a log that is not this
+	// block's. An ordinary error: the cursor stays and the next head retries.
+	for _, l := range logs {
+		if l.BlockHash != b.Hash || l.Removed {
+			return fmt.Errorf("getLogs %d: log %d of block %s (removed=%t) does not belong to block %s",
+				b.Number, l.LogIndex, l.BlockHash, l.Removed, b.Hash)
+		}
 	}
 
 	if err := i.sink.OnBlock(ctx, b, logs); err != nil {
@@ -512,5 +609,6 @@ func (i *Ingestor) dispatchBlock(ctx context.Context, b *Block) error {
 	}
 
 	i.lastBlock = b.Number
+	i.noteCursor()
 	return nil
 }

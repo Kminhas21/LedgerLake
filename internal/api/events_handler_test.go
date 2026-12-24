@@ -1,13 +1,18 @@
 package api
 
 import (
+	"context"
 	"database/sql"
+	"fmt"
 	"net/http"
+	"strconv"
 	"testing"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"miniedge/blockchain/internal/query"
 )
 
 // TestListEvents_ReturnsCanonicalOnlyNewestFirst is the direct test for
@@ -108,4 +113,32 @@ func TestListEventsAsOf_DatabaseFailureNeverLeaksTableNames(t *testing.T) {
 	assert.NotContains(t, body.Error, "swap_events")
 	assert.NotContains(t, body.Error, "SELECT")
 	assert.NotContains(t, body.Error, "sql:")
+}
+
+// TestListEventsAsOf_RefusesResultsAboveTheRowCap pins both sides of the
+// boundary: exactly the cap is answered in full, one more is refused.
+func TestListEventsAsOf_RefusesResultsAboveTheRowCap(t *testing.T) {
+	s := openTestServer(t)
+	_, err := s.DB.ExecContext(context.Background(), `
+		INSERT INTO swap_events
+		  (block_number, block_hash, parent_hash, log_index, tx_hash, pool_address,
+		   sender, amount0, amount1, sqrt_price_x96, tick, liquidity, block_timestamp)
+		SELECT n, 'h' || n, 'p', 0, 't', $1, '0xsender', 1, -1, 1, 0, 1, now()
+		FROM generate_series(1, $2::int) AS n
+	`, testPool, query.MaxRows+1)
+	require.NoError(t, err)
+
+	rec := doRequest(s, http.MethodGet, fmt.Sprintf("/events/%d", query.MaxRows), nil)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var rows []map[string]interface{}
+	decodeBody(t, rec, &rows)
+	assert.Len(t, rows, query.MaxRows)
+
+	rec = doRequest(s, http.MethodGet, fmt.Sprintf("/events/%d", query.MaxRows+1), nil)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	var body errorBody
+	decodeBody(t, rec, &body)
+	assert.Contains(t, body.Error, strconv.Itoa(query.MaxRows))
+	assert.Contains(t, body.Error, "POST /query")
+	assert.Contains(t, body.Error, "block_number >=")
 }

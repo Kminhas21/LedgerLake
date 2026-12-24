@@ -5,14 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 
 	"miniedge/blockchain/internal/control"
+	"miniedge/blockchain/internal/query"
 	"miniedge/blockchain/internal/views"
 )
 
@@ -29,6 +32,14 @@ const maxControlBodyBytes = 4 << 10
 // connection from holding a transaction (and the row lock it takes) open
 // indefinitely.
 const controlRequestTimeout = 10 * time.Second
+
+// validText reports whether s can be stored in or compared with a Postgres
+// text column: valid UTF-8 (a path can carry any byte) and no NUL.
+func validText(s string) bool {
+	return utf8.ValidString(s) && strings.IndexByte(s, 0) < 0
+}
+
+const invalidViewName = "view name must be valid UTF-8 without NUL bytes"
 
 // ListViews returns every registered (view_name, version) row from
 // materialized_views — the full rollout history, not only whichever
@@ -108,6 +119,10 @@ func (s *Server) RegisterView(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "view_name is required", nil)
 		return
 	}
+	if !validText(req.ViewName) {
+		s.writeError(w, http.StatusBadRequest, "view_name must not contain NUL bytes", nil)
+		return
+	}
 	if !views.KnownKinds[req.Kind] {
 		s.writeError(w, http.StatusBadRequest, fmt.Sprintf(
 			"kind %q is not one of the view kinds this system can compute: %s",
@@ -137,7 +152,15 @@ func (s *Server) RegisterView(w http.ResponseWriter, r *http.Request) {
 		// into a loud unique violation for whichever commits second. There
 		// is no sentinel to classify it by, and it is a genuine failure the
 		// caller can simply retry, so it takes the same generic 500 as any
-		// other database error, logged server-side.
+		// database error, logged server-side.
+		//
+		// The exception is params that jsonb itself refuses (a \u0000
+		// escape, an oversized number): the caller's mistake, not ours.
+		if query.IsDataException(err) {
+			s.writeError(w, http.StatusBadRequest,
+				"params holds a value the database cannot store (such as \\u0000 or an oversized number)", nil)
+			return
+		}
 		s.writeError(w, http.StatusInternalServerError, "", err)
 		return
 	}
@@ -146,11 +169,6 @@ func (s *Server) RegisterView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// No ViewRolloutPct gauge is set here, unlike PromoteView. That series
-	// tracks rollout *decisions*; a fresh registration has had none made
-	// about it yet, and seeding the gauge at the initial canary percentage
-	// would make an untouched registration indistinguishable from one an
-	// operator deliberately dialed to 10%.
 	s.writeJSON(w, http.StatusCreated, map[string]interface{}{
 		"view_name":   req.ViewName,
 		"version":     version,
@@ -197,6 +215,10 @@ func (s *Server) RegisterView(w http.ResponseWriter, r *http.Request) {
 // not fill the gap itself.
 func (s *Server) ListViewOutput(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
+	if !validText(name) {
+		s.writeError(w, http.StatusBadRequest, invalidViewName, nil)
+		return
+	}
 
 	versionStr := r.URL.Query().Get("version")
 	if versionStr == "" {
@@ -205,7 +227,7 @@ func (s *Server) ListViewOutput(w http.ResponseWriter, r *http.Request) {
 				"(view_name, version) and there is no implicit \"current\" version to assume", nil)
 		return
 	}
-	version, err := strconv.Atoi(versionStr)
+	version, err := strconv.ParseInt(versionStr, 10, 32) // version is an INT
 	if err != nil || version <= 0 {
 		s.writeError(w, http.StatusBadRequest,
 			fmt.Sprintf("version must be a positive integer, got %q", versionStr), nil)
@@ -276,12 +298,17 @@ type rollbackRequest struct {
 func (s *Server) PromoteView(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 
+	if !validText(name) {
+		s.writeError(w, http.StatusBadRequest, invalidViewName, nil)
+		return
+	}
+
 	var req promoteRequest
 	if !s.decodeJSONBody(w, r, maxControlBodyBytes, &req) {
 		return
 	}
-	if req.Version <= 0 {
-		s.writeError(w, http.StatusBadRequest, "version must be a positive integer", nil)
+	if req.Version <= 0 || req.Version > math.MaxInt32 {
+		s.writeError(w, http.StatusBadRequest, "version must be a positive 32-bit integer", nil)
 		return
 	}
 	if req.RolloutPct < 0 || req.RolloutPct > 100 {
@@ -308,15 +335,6 @@ func (s *Server) PromoteView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Recorded only now the transaction has committed -- a promote whose
-	// commit fails above returns before reaching this line, so the gauge
-	// can never claim a percentage the database does not actually hold.
-	// See RollbackView's matching DeleteLabelValues for the other half of
-	// this series' lifecycle.
-	if s.Metrics != nil {
-		s.Metrics.ViewRolloutPct.WithLabelValues(name, strconv.Itoa(req.Version)).Set(float64(req.RolloutPct))
-	}
-
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{
 		"view_name":   name,
 		"version":     req.Version,
@@ -341,18 +359,28 @@ func (s *Server) PromoteView(w http.ResponseWriter, r *http.Request) {
 func (s *Server) RollbackView(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 
+	if !validText(name) {
+		s.writeError(w, http.StatusBadRequest, invalidViewName, nil)
+		return
+	}
+
 	var req rollbackRequest
 	if !s.decodeJSONBody(w, r, maxControlBodyBytes, &req) {
 		return
 	}
-	if req.Version <= 0 {
-		s.writeError(w, http.StatusBadRequest, "version must be a positive integer", nil)
+	if req.Version <= 0 || req.Version > math.MaxInt32 {
+		s.writeError(w, http.StatusBadRequest, "version must be a positive 32-bit integer", nil)
 		return
 	}
 	if req.Reason == "" {
 		s.writeError(w, http.StatusBadRequest,
 			"reason is required: materialized_views.rollback_reason is this project's "+
 				"audit trail for why a version was pulled, and an empty reason defeats it", nil)
+		return
+	}
+
+	if !validText(req.Reason) {
+		s.writeError(w, http.StatusBadRequest, "reason must not contain NUL bytes", nil)
 		return
 	}
 
@@ -373,16 +401,6 @@ func (s *Server) RollbackView(w http.ResponseWriter, r *http.Request) {
 	if err := tx.Commit(); err != nil {
 		s.writeError(w, http.StatusInternalServerError, "", err)
 		return
-	}
-
-	// Removed, not zeroed, and only now the transaction has committed -- see
-	// ViewRolloutPct's doc comment in internal/metrics for why absence
-	// rather than a zero value is what a rolled-back version must report.
-	// A rollback whose commit fails above returns before reaching this
-	// line, so the series survives exactly as long as the row it describes
-	// claims to still be active.
-	if s.Metrics != nil {
-		s.Metrics.ViewRolloutPct.DeleteLabelValues(name, strconv.Itoa(req.Version))
 	}
 
 	s.writeJSON(w, http.StatusOK, map[string]interface{}{

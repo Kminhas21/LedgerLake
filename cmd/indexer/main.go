@@ -4,9 +4,9 @@
 // All configuration comes from environment variables — there is no config
 // file — so the same binary runs unchanged in every environment:
 //
-// The database must have every migration in migrations/ applied before the
-// indexer will start; see the README. It checks at startup rather than
-// discovering it mid-reorg.
+// The database must have migrations 001-004 applied before the indexer will
+// start: it checks at startup rather than discovering it mid-reorg. 005 only
+// adds performance indexes and is not checked; see the README.
 //
 //	DATABASE_URL   Postgres DSN (required)
 //	BASE_WS_URL    Base mainnet WebSocket RPC endpoint (required)

@@ -21,8 +21,8 @@ services:
     image: postgres:16
     # Pinned rather than left to compose's default ("<project>-postgres-1"):
     # this project already has exactly one dev Postgres, container
-    # ledgerlake-postgres, bound to host port 5432 and holding real data --
-    # every test in this repo talks to it. Naming this service's container
+    # ledgerlake-postgres, bound to host port 5432 and holding real data,
+    # next to the separate ledger_test database the test suite uses. Naming this service's container
     # the same thing means there is only ever one candidate container to
     # reason about, never a second "<project>-postgres-1" quietly bound to
     # the same port (which would fail to bind anyway) or, worse, bound to a
@@ -38,7 +38,7 @@ services:
       POSTGRES_USER: ledger
       POSTGRES_PASSWORD: ledger
       POSTGRES_DB: ledger
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:5432:5432"]
     volumes: [pgdata:/var/lib/postgresql/data]
     # "The container is running" and "Postgres is accepting connections"
     # are different moments -- initdb runs first. Without this healthcheck
@@ -56,7 +56,7 @@ services:
   prometheus:
     image: prom/prometheus:latest
     container_name: ledgerlake-prometheus
-    ports: ["9090:9090"]
+    ports: ["127.0.0.1:9090:9090"]
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
     # prometheus.yml scrapes cmd/indexer and cmd/api on the *host*, since
@@ -71,11 +71,11 @@ services:
   grafana:
     image: grafana/grafana:latest
     container_name: ledgerlake-grafana
-    ports: ["3000:3000"]
+    ports: ["127.0.0.1:3000:3000"]
     environment:
-      # Local-only default credential. Fine for a throwaway dev instance
-      # nobody exposes beyond localhost; do not carry this into anything
-      # that leaves a laptop.
+      # Local-only default credential. Tolerable only because every port in
+      # this file is published on 127.0.0.1; do not carry it into anything
+      # reachable from another machine.
       GF_SECURITY_ADMIN_PASSWORD: admin
     # Both the Prometheus datasource and the LedgerLake Overview dashboard
     # are provisioned from files in this repo, so `docker compose up -d
