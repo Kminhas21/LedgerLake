@@ -94,7 +94,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "no scrape yet",
+          "noValue": "indexer not being scraped",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -122,7 +122,7 @@
         "orientation": "auto",
         "textMode": "auto",
         "colorMode": "background",
-        "graphMode": "area",
+        "graphMode": "none",
         "justifyMode": "auto"
       },
       "targets": [
@@ -132,6 +132,7 @@
             "type": "prometheus",
             "uid": "ledgerlake-prometheus"
           },
+          "instant": true,
           "expr": "ledgerlake_ingestor_consecutive_failures{job=\"indexer\"}",
           "legendFormat": "consecutive failures"
         }
@@ -378,7 +379,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "s",
-          "noValue": "no scrape yet",
+          "noValue": "indexer not being scraped",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -412,6 +413,7 @@
             "type": "prometheus",
             "uid": "ledgerlake-prometheus"
           },
+          "instant": true,
           "expr": "time() - ledgerlake_last_head_timestamp_seconds{job=\"indexer\"}",
           "legendFormat": "seconds since last head"
         }
