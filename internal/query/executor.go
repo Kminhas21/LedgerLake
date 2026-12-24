@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/ethereum/go-ethereum/common"
+	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
@@ -571,7 +573,11 @@ func buildFilter(f Filter, idx int, schema *tableSchema) (clause string, arg int
 		}
 		// No cast: the parameter is text and so is the column, which is what
 		// makes ordering comparisons on text work.
-		return fmt.Sprintf("%s %s $%d", c.name, op, idx), f.Value, nil
+		value := f.Value
+		if f.Op == OpEq || f.Op == OpNeq {
+			value = storedHexCase(c.name, value)
+		}
+		return fmt.Sprintf("%s %s $%d", c.name, op, idx), value, nil
 
 	case colTimestamp:
 		if f.Literal != LiteralString {
@@ -603,6 +609,27 @@ func buildFilter(f Filter, idx int, schema *tableSchema) (clause string, arg int
 	return "", nil, fmt.Errorf(
 		"query: %s has Postgres type %q, which this query layer cannot compare against a literal; "+
 			"it can still be listed in the SELECT list", c.name, c.pgType)
+}
+
+// storedHexCase respells a hex value the way the indexer wrote it — addresses
+// EIP-55 checksummed, hashes lowercase — so equality is case-blind while the
+// column stays bare and its index usable. Anything else is returned unchanged.
+func storedHexCase(column, value string) string {
+	lower := strings.ToLower(value)
+	if !strings.HasPrefix(lower, "0x") {
+		return value
+	}
+	switch column {
+	case "pool_address", "sender":
+		if common.IsHexAddress(lower) {
+			return common.HexToAddress(lower).Hex()
+		}
+	case "block_hash", "parent_hash", "tx_hash":
+		if b, err := hexutil.Decode(lower); err == nil && len(b) == common.HashLength {
+			return lower
+		}
+	}
+	return value
 }
 
 // sqlOperator maps an Op onto its SQL text. It rejects anything outside the

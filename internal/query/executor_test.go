@@ -819,3 +819,28 @@ func TestExecute_NarrowingUnderTheCapStillWorks(t *testing.T) {
 	require.NoError(t, err)
 	assert.Len(t, rows, 5)
 }
+
+// Addresses are stored checksummed and hashes lowercase, so a filter written in
+// another hex case must still match rather than answering with nothing.
+func TestExecute_HexFiltersIgnoreCase(t *testing.T) {
+	db := openTestDB(t)
+	const (
+		pool   = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
+		sender = "0xE592427A0AEce92De3Edee1F18E0157C05861564"
+		txHash = "0xab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12cd34ef56ab12"
+	)
+	insertSwap(t, db, swapRow{block: 1, pool: pool, sender: sender, txHash: txHash})
+	insertSwap(t, db, swapRow{block: 2})
+
+	for column, stored := range map[string]string{"pool_address": pool, "sender": sender, "tx_hash": txHash} {
+		upper := "0x" + strings.ToUpper(stored[2:])
+		for _, value := range []string{stored, strings.ToLower(stored), upper, strings.ToUpper(stored)} {
+			for op, want := range map[string]string{"=": "1", "!=": "2"} {
+				sqlText := fmt.Sprintf("SELECT block_number FROM swap_events WHERE %s %s '%s'", column, op, value)
+				rows, err := Execute(context.Background(), db, mustParse(t, sqlText))
+				require.NoError(t, err, sqlText)
+				assert.Equal(t, []string{want}, blockNumbersOf(t, rows), sqlText)
+			}
+		}
+	}
+}
