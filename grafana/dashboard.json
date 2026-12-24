@@ -218,7 +218,7 @@
       "id": 5,
       "type": "timeseries",
       "title": "Confidence watermarks (safe / finalized height)",
-      "description": "ledgerlake_confidence_safe_height and ledgerlake_confidence_finalized_height (job=\"indexer\") -- the connected Base node's own \"safe\" and \"finalized\" tags as of the last promotion pass (PROMOTION_INTERVAL, default 1m), not a confirmation-count guess. Both read 0 until the promoter has run at least once. finalized should trail safe by minutes, following L1 finality; rows at or below the finalized line are immutable (migrations/002's CHECK). If safe stops advancing while ingestion lag stays healthy, the node itself has stopped moving its tag -- not an indexer problem. Gaps are left as gaps.",
+      "description": "ledgerlake_confidence_safe_height and ledgerlake_confidence_finalized_height (job=\"indexer\") -- the connected Base node's own \"safe\" and \"finalized\" tags as of the last promotion pass (PROMOTION_INTERVAL, default 1m), not a confirmation-count guess. Both read 0 until the promoter has run at least once. finalized should trail safe by minutes, following L1 finality; rows promoted up to the finalized line are immutable (migrations/002's CHECK). If safe stops advancing while ingestion lag stays healthy, the node itself has stopped moving its tag -- not an indexer problem. Gaps are left as gaps.",
       "datasource": {
         "type": "prometheus",
         "uid": "ledgerlake-prometheus"
@@ -361,6 +361,63 @@
       ]
     },
     {
+      "id": 9,
+      "type": "stat",
+      "title": "Seconds since the last chain head",
+      "description": "time() - ledgerlake_last_head_timestamp_seconds{job=\"indexer\"}. Base mines a block every two seconds; a reading that keeps growing means heads have stopped arriving. A very large value means none has arrived since the indexer started.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "ledgerlake-prometheus"
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 24,
+        "x": 0,
+        "y": 38
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "noValue": "no scrape yet",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 120
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "background"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "prometheus",
+            "uid": "ledgerlake-prometheus"
+          },
+          "expr": "time() - ledgerlake_last_head_timestamp_seconds{job=\"indexer\"}",
+          "legendFormat": "seconds since last head"
+        }
+      ]
+    },
+    {
       "id": 8,
       "type": "text",
       "title": "What this dashboard deliberately does not show",
@@ -372,7 +429,7 @@
       },
       "options": {
         "mode": "markdown",
-        "content": "**No `view_output` panel, and no Postgres datasource.** Two things were considered for this dashboard and deliberately left out, because each would have produced a panel that looks healthy while measuring nothing:\n\n- A `ledgerlake_view_compute_lag_seconds` metric. It would measure staleness against the last recompute of a view, and nothing in this codebase recomputes `view_output` on a schedule -- so the series would be permanently absent. `internal/metrics/metrics.go` records the same ruling: only metrics with a real writer ship.\n- A graph over `view_output.value`. `view_output` is a Postgres table, not a Prometheus series, so Prometheus cannot query it at all -- and adding a Postgres datasource does not rescue it, because `migrations/004_views.up.sql` states outright that no code writes to `view_output` and no refresh job exists. A SQL panel against it would be empty in every environment this dashboard could be pointed at.\n\nWhat is here is built only from the eight metrics `internal/metrics` actually has a writer for (`ledgerlake_reorgs_detected_total`, `ledgerlake_rows_orphaned_total`, `ledgerlake_ingestion_lag_blocks`, `ledgerlake_ingestor_consecutive_failures`, `ledgerlake_confidence_safe_height`, `ledgerlake_confidence_finalized_height` from `job=\"indexer\"`; `ledgerlake_view_rollout_pct` and `ledgerlake_commit_log_size` from `job=\"api\"`) -- every panel above can show real data the moment both binaries are running, and none of them can be permanently, structurally empty."
+        "content": "**No `view_output` panel, and no Postgres datasource.** Two things were considered for this dashboard and deliberately left out, because each would have produced a panel that looks healthy while measuring nothing:\n\n- A `ledgerlake_view_compute_lag_seconds` metric. It would measure staleness against the last recompute of a view, and nothing in this codebase recomputes `view_output` on a schedule -- so the series would be permanently absent. `internal/metrics/metrics.go` records the same ruling: only metrics with a real writer ship.\n- A graph over `view_output.value`. `view_output` is a Postgres table, not a Prometheus series, so Prometheus cannot query it at all -- and adding a Postgres datasource does not rescue it, because `migrations/004_views.up.sql` states outright that no code writes to `view_output` and no refresh job exists. A SQL panel against it would be empty in every environment this dashboard could be pointed at.\n\nWhat is here is built only from the nine metrics `internal/metrics` actually has a writer for (`ledgerlake_reorgs_detected_total`, `ledgerlake_rows_orphaned_total`, `ledgerlake_ingestion_lag_blocks`, `ledgerlake_ingestor_consecutive_failures`, `ledgerlake_last_head_timestamp_seconds`, `ledgerlake_confidence_safe_height`, `ledgerlake_confidence_finalized_height` from `job=\"indexer\"`; `ledgerlake_view_rollout_pct` and `ledgerlake_commit_log_size` from `job=\"api\"`) -- every panel above can show real data the moment both binaries are running, and none of them can be permanently, structurally empty."
       }
     }
   ],

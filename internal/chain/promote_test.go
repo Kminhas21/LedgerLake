@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ import (
 type fakeTagFetcher struct {
 	mu       sync.Mutex
 	byTag    map[BlockTag]*Block
+	byNumber map[uint64]*Block
 	errByTag map[BlockTag]error
 	calls    map[BlockTag]int
 }
@@ -38,19 +40,45 @@ type fakeTagFetcher struct {
 func newFakeTagFetcher() *fakeTagFetcher {
 	return &fakeTagFetcher{
 		byTag:    map[BlockTag]*Block{},
+		byNumber: map[uint64]*Block{},
 		errByTag: map[BlockTag]error{},
 		calls:    map[BlockTag]int{},
 	}
 }
 
-// set configures tag to resolve to a block at the given height, clearing
-// any error previously configured for it.
+// set configures tag to resolve to the canonical block at the given height,
+// clearing any error previously configured for it.
 func (f *fakeTagFetcher) set(tag BlockTag, number uint64) *fakeTagFetcher {
+	return f.setBlock(tag, pipelineBlock(number))
+}
+
+// setBlock is set for a block on any fork.
+func (f *fakeTagFetcher) setBlock(tag BlockTag, b *Block) *fakeTagFetcher {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.byTag[tag] = &Block{Number: number, Hash: fmt.Sprintf("0x%s%d", tag, number)}
+	f.byTag[tag] = b
 	delete(f.errByTag, tag)
 	return f
+}
+
+// serve makes the node's chain hold blocks, by number.
+func (f *fakeTagFetcher) serve(blocks ...*Block) *fakeTagFetcher {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, b := range blocks {
+		f.byNumber[b.Number] = b
+	}
+	return f
+}
+
+func (f *fakeTagFetcher) BlockByNumber(ctx context.Context, n uint64) (*Block, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	b, ok := f.byNumber[n]
+	if !ok {
+		return nil, fmt.Errorf("fakeTagFetcher: no block %d", n)
+	}
+	return b, nil
 }
 
 // setErr configures tag to fail with err until the next call to set.
@@ -179,6 +207,126 @@ func TestConfidencePromoter_TagUnsupportedFailsLoudlyWithoutPromoting(t *testing
 
 	assert.Equal(t, "unsafe", confidenceOf(t, s, "blocks", 1), "no promotion at all must happen this pass, not even against the tag that resolved")
 	assert.Equal(t, "unsafe", confidenceOf(t, s, "swap_events", 1))
+}
+
+// The bug this guards against: the stored tip 5 lost its fork while the indexer
+// was offline and the node has finalized 5b. Promoting by height alone made the
+// losing block finalized, so the reorg was refused and every restart halted.
+func TestConfidencePromoter_OfflineReorgRecoversOnRestart(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	ctx := context.Background()
+	client := newFakeRPCClient()
+	ingestCanonical(t, newIndexerOn(t, s, client, fetcher), client, 5)
+
+	fork5 := forkBlock(5, canonicalHash(4))
+	fork6 := forkBlock(6, fork5.Hash)
+	fork7 := forkBlock(7, fork6.Hash)
+	serveFork(client, fetcher, fork5, fork6, fork7)
+	for _, tc := range []struct {
+		name string
+		tag  *Block
+	}{
+		{"finalized at the stored tip", fork5},
+		{"finalized past the stored tip", fork6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node := newFakeTagFetcher().setBlock(SafeTag, tc.tag).setBlock(FinalizedTag, tc.tag).serve(fork5, fork6)
+			require.NoError(t, NewConfidencePromoter(s, node, testLogger()).RunPromotion(ctx))
+			assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM blocks WHERE confidence <> 'unsafe'"))
+			assert.Equal(t, 0, countRows(t, s, "SELECT count(*) FROM swap_events WHERE confidence <> 'unsafe'"))
+		})
+	}
+
+	restarted := newIndexerOn(t, s, client, fetcher)
+	resumeAt, _, err := restarted.Pipeline.Resume(ctx)
+	require.NoError(t, err)
+	restarted.Ingestor.SeedCursor(resumeAt)
+	require.NoError(t, restarted.Ingestor.processBlock(ctx, fork6))
+	require.NoError(t, restarted.Ingestor.processBlock(ctx, fork7))
+	require.NoError(t, restarted.Pipeline.Halted())
+	assert.Equal(t, fork5.Hash, blockHashAt(t, s, 5))
+
+	node := newFakeTagFetcher().setBlock(SafeTag, fork6).setBlock(FinalizedTag, fork5)
+	require.NoError(t, NewConfidencePromoter(s, node, testLogger()).RunPromotion(ctx))
+	for n, want := range map[uint64]string{1: "finalized", 5: "finalized", 6: "safe", 7: "unsafe"} {
+		assert.Equal(t, want, confidenceOf(t, s, "blocks", n), "height %d", n)
+	}
+	assert.Equal(t, 5, countRows(t, s, "SELECT count(*) FROM swap_events WHERE confidence = 'finalized' AND status = 'canonical'"))
+	assert.Equal(t, "orphaned", swapStatusFor(t, s, canonicalHash(5)))
+}
+
+// While the indexer is behind the tags, everything it holds is promoted once
+// the node confirms the block at the stored tip.
+func TestConfidencePromoter_TagsAheadOfTheStoreAnchorAtTheStoredTip(t *testing.T) {
+	_, _, s := newTestPipeline(t, 64)
+	seedCanonicalChain(t, s, 1, 3)
+	node := newFakeTagFetcher().set(SafeTag, 9).set(FinalizedTag, 8).serve(pipelineBlock(3))
+
+	require.NoError(t, NewConfidencePromoter(s, node, testLogger()).RunPromotion(context.Background()))
+
+	assert.Equal(t, 3, countRows(t, s, "SELECT count(*) FROM blocks WHERE confidence = 'finalized'"))
+	assert.Equal(t, 3, countRows(t, s, "SELECT count(*) FROM swap_events WHERE confidence = 'finalized'"))
+}
+
+func TestConfidencePromoter_EmptyStorePromotesNothing(t *testing.T) {
+	_, _, s := newTestPipeline(t, 64)
+	node := newFakeTagFetcher().set(SafeTag, 9).set(FinalizedTag, 8)
+
+	require.NoError(t, NewConfidencePromoter(s, node, testLogger()).RunPromotion(context.Background()))
+}
+
+// levelsOf returns a logger and the levels at which msg was logged through it.
+func levelsOf(msg string) (*slog.Logger, *[]slog.Level) {
+	var levels []slog.Level
+	return slog.New(&onRecordHandler{msg: msg, fn: func(r slog.Record) { levels = append(levels, r.Level) }}), &levels
+}
+
+// Blocks that no parent hash leads to can never be promoted from above, so every
+// pass has to say so for as long as they are there.
+func TestConfidencePromoter_WarnsWhilePromotionStopsAboveUnfinalizedBlocks(t *testing.T) {
+	_, _, s := newTestPipeline(t, 64)
+	seedCanonicalChain(t, s, 1, 6)
+	ctx := context.Background()
+	logger, levels := levelsOf("confidence promotion stopped at a block that does not link to the one below; older blocks stay unfinalized")
+	node := newFakeTagFetcher().set(SafeTag, 4).set(FinalizedTag, 3)
+	p := NewConfidencePromoter(s, node, logger)
+
+	require.NoError(t, p.RunPromotion(ctx))
+	require.Empty(t, *levels, "a linked history is not worth a warning")
+
+	_, err := s.DB.ExecContext(ctx, "UPDATE blocks SET parent_hash = '0xother' WHERE block_number = 5")
+	require.NoError(t, err)
+	node.set(SafeTag, 6).set(FinalizedTag, 5)
+	require.NoError(t, p.RunPromotion(ctx))
+	node.set(FinalizedTag, 6)
+	require.NoError(t, p.RunPromotion(ctx))
+
+	assert.Equal(t, []slog.Level{slog.LevelWarn, slog.LevelWarn}, *levels)
+	assert.Equal(t, "safe", confidenceOf(t, s, "blocks", 4))
+	assert.Equal(t, "finalized", confidenceOf(t, s, "blocks", 6))
+}
+
+// A fresh database starts above the node's tags, so skipping is normal until a
+// tier has been anchored for the first time.
+func TestConfidencePromoter_SkippedTierIsAWarningOnlyAfterTheFirstAnchor(t *testing.T) {
+	_, _, s := newTestPipeline(t, 64)
+	seedCanonicalChain(t, s, 5, 8)
+	ctx := context.Background()
+	logger, levels := levelsOf("confidence promotion skipped: the store does not hold the node's block")
+	node := newFakeTagFetcher().set(SafeTag, 4).set(FinalizedTag, 3)
+	p := NewConfidencePromoter(s, node, logger)
+
+	require.NoError(t, p.RunPromotion(ctx))
+	assert.Equal(t, []slog.Level{slog.LevelInfo, slog.LevelInfo}, *levels)
+
+	*levels = nil
+	node.set(SafeTag, 6).set(FinalizedTag, 5)
+	require.NoError(t, p.RunPromotion(ctx))
+	assert.Empty(t, *levels)
+
+	node.setBlock(SafeTag, forkBlock(7, canonicalHash(6)))
+	require.NoError(t, p.RunPromotion(ctx))
+	assert.Equal(t, []slog.Level{slog.LevelWarn}, *levels)
 }
 
 // -----------------------------------------------------------------------

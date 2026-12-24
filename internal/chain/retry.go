@@ -53,6 +53,11 @@ const retryMaxDelay = 30 * time.Second
 // roughly once per arriving head, not one unbroken retry loop.
 const retryMaxAttempts = 5
 
+// rpcAttemptTimeout bounds one RPC attempt: an HTTP call, the websocket dial,
+// or eth_subscribe. Without it a node that stops answering blocks ingestion
+// forever while every metric keeps its last healthy-looking value.
+const rpcAttemptTimeout = 15 * time.Second
+
 // isRetryableRPCError reports whether err is worth retrying: an HTTP 429
 // (rate limited) or 5xx (provider-side failure) response. Both are
 // conditions on the RPC PROVIDER's side, not the request's -- retrying a
@@ -149,13 +154,16 @@ func ctxSleep(ctx context.Context, d time.Duration) error {
 type retrier struct {
 	base, capAt time.Duration
 	maxAttempts int
-	jitter      func(time.Duration) time.Duration
-	sleep       func(ctx context.Context, d time.Duration) error
+	// attemptTimeout bounds each call of fn, so a node that never answers
+	// cannot block the caller.
+	attemptTimeout time.Duration
+	jitter         func(time.Duration) time.Duration
+	sleep          func(ctx context.Context, d time.Duration) error
 }
 
 // newRetrier builds a retrier with production defaults.
 func newRetrier() retrier {
-	return retrier{base: retryBaseDelay, capAt: retryMaxDelay, maxAttempts: retryMaxAttempts, jitter: fullJitter, sleep: ctxSleep}
+	return retrier{base: retryBaseDelay, capAt: retryMaxDelay, maxAttempts: retryMaxAttempts, attemptTimeout: rpcAttemptTimeout, jitter: fullJitter, sleep: ctxSleep}
 }
 
 // effective fills in production defaults for any zero-value field, so a
@@ -174,6 +182,9 @@ func (r retrier) effective() retrier {
 	if r.maxAttempts <= 0 {
 		r.maxAttempts = retryMaxAttempts
 	}
+	if r.attemptTimeout <= 0 {
+		r.attemptTimeout = rpcAttemptTimeout
+	}
 	if r.jitter == nil {
 		r.jitter = fullJitter
 	}
@@ -184,7 +195,8 @@ func (r retrier) effective() retrier {
 }
 
 // do calls fn, retrying with exponential backoff and full jitter for as
-// long as fn's error is retryable (isRetryableRPCError), ctx allows, AND
+// long as fn's error is retryable (isRetryableRPCError, or the attempt
+// outlived attemptTimeout while ctx did not), ctx allows, AND
 // the attempt budget (maxAttempts) is not exhausted. A non-retryable
 // error, or a success, returns immediately -- retrying something backoff
 // cannot fix would turn a permanent failure into a loop that never
@@ -203,12 +215,15 @@ func (r retrier) effective() retrier {
 // its own fresh budget and its own fresh backoff sequence starting at
 // attempt 0 -- so a sustained outage is retried in bounded bursts roughly
 // once per caller invocation, not one unbroken loop.
-func (r retrier) do(ctx context.Context, fn func() error) error {
+func (r retrier) do(ctx context.Context, fn func(context.Context) error) error {
 	r = r.effective()
 	var err error
 	for attempt := 0; attempt < r.maxAttempts; attempt++ {
-		err = fn()
-		if err == nil || !isRetryableRPCError(err) {
+		attemptCtx, cancel := context.WithTimeout(ctx, r.attemptTimeout)
+		err = fn(attemptCtx)
+		timedOut := errors.Is(attemptCtx.Err(), context.DeadlineExceeded)
+		cancel()
+		if err == nil || (!timedOut && !isRetryableRPCError(err)) {
 			return err
 		}
 		if ctx.Err() != nil {

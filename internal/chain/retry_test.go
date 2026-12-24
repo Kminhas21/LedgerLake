@@ -100,7 +100,7 @@ func TestRetrier_Do_RetriesRetryableFailuresWithGrowingDelaysThenSucceeds(t *tes
 
 	attempts := 0
 	failures := 4
-	err := r.do(context.Background(), func() error {
+	err := r.do(context.Background(), func(context.Context) error {
 		attempts++
 		if attempts <= failures {
 			return rpc.HTTPError{StatusCode: 429, Status: "429 Too Many Requests"}
@@ -146,7 +146,7 @@ func TestRetrier_Do_GivesUpAfterBudgetExhausted(t *testing.T) {
 	}
 
 	attempts := 0
-	err := r.do(context.Background(), func() error {
+	err := r.do(context.Background(), func(context.Context) error {
 		attempts++
 		return rpc.HTTPError{StatusCode: 429, Status: "429 Too Many Requests"}
 	})
@@ -177,7 +177,7 @@ func TestRetrier_Do_DoesNotRetryNonRetryableError(t *testing.T) {
 
 	attempts := 0
 	permanent := rpc.HTTPError{StatusCode: 400, Status: "400 Bad Request"}
-	err := r.do(context.Background(), func() error {
+	err := r.do(context.Background(), func(context.Context) error {
 		attempts++
 		return permanent
 	})
@@ -213,7 +213,7 @@ func TestRetrier_Do_RespectsContextCancellation(t *testing.T) {
 	}()
 
 	start := time.Now()
-	err := r.do(ctx, func() error {
+	err := r.do(ctx, func(context.Context) error {
 		return rpc.HTTPError{StatusCode: 429} // always retryable, so do would otherwise sleep longDelay every time
 	})
 	elapsed := time.Since(start)
@@ -233,7 +233,7 @@ func TestRetrier_Do_RespectsContextCancellation(t *testing.T) {
 func TestRetrier_Do_ZeroValueIsSafe(t *testing.T) {
 	var r retrier // zero value
 	attempts := 0
-	err := r.do(context.Background(), func() error {
+	err := r.do(context.Background(), func(context.Context) error {
 		attempts++
 		return nil
 	})
@@ -337,4 +337,50 @@ func TestClient_BlockByNumber_DoesNotRetryNonRetryableStatus(t *testing.T) {
 	_, err = c.BlockByNumber(context.Background(), 42)
 	require.Error(t, err)
 	assert.Equal(t, int32(1), atomic.LoadInt32(attempts), "a 404 is not retryable and must fail on the first request")
+}
+
+// hangingHTTP is a Client whose node accepts requests and never answers them.
+func hangingHTTP(t *testing.T, calls *atomic.Int32) *Client {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		<-release
+	}))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) }) // runs before srv.Close, which waits for handlers
+	httpClient, err := ethclient.Dial(srv.URL)
+	require.NoError(t, err)
+	t.Cleanup(httpClient.Close)
+	r := fastTestRetrier()
+	r.maxAttempts, r.attemptTimeout = 3, 50*time.Millisecond
+	return &Client{http: httpClient, retry: r}
+}
+
+func TestClient_HungAttemptTimesOutAndIsRetried(t *testing.T) {
+	var calls atomic.Int32
+	c := hangingHTTP(t, &calls)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	_, err := c.ChainID(ctx)
+
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, ctx.Err(), "the attempt deadline, not the caller's, must have ended the call")
+	assert.ErrorContains(t, err, "gave up after 3 attempts")
+	assert.Equal(t, int32(3), calls.Load())
+}
+
+func TestClient_ParentCancellationEndsAHungCallAtOnce(t *testing.T) {
+	var calls atomic.Int32
+	c := hangingHTTP(t, &calls)
+	c.retry.attemptTimeout = time.Minute
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	start := time.Now()
+
+	_, err := c.ChainID(ctx)
+
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Less(t, time.Since(start), 2*time.Second)
+	assert.Equal(t, int32(1), calls.Load())
 }

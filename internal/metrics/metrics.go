@@ -176,9 +176,10 @@ type IndexerMetrics struct {
 
 	// ConfidenceFinalizedHeight is the same reading for the node's
 	// "finalized" tag. This is the number that makes the Bronze/Silver/Gold
-	// tier model observable on a dashboard: everything at or below it is
-	// immutable (see migrations/002_confidence_tier.up.sql's CHECK and
-	// MarkOrphaned's finalized guard), and on Base it should trail
+	// tier model observable on a dashboard: once a promotion pass has
+	// matched the store against it, everything at or below it is immutable
+	// (see migrations/002_confidence_tier.up.sql's CHECK and MarkOrphaned's
+	// finalized guard), and on Base it should trail
 	// ConfidenceSafeHeight by minutes, following L1 finality. A value of 0
 	// after the promoter has run at least once means the node has never
 	// reported a finalized block -- worth an alert on any chain that has
@@ -206,6 +207,13 @@ type IndexerMetrics struct {
 	// exactly 0) is the check that would have caught this incident on day
 	// one instead of day four.
 	ConsecutiveFailures prometheus.Gauge
+
+	// LastHeadTimestamp is when the ingestor last received a chain head, in
+	// Unix seconds. It is the stall signal that needs no head to arrive: a
+	// silent subscription leaves every other indexer gauge at its last,
+	// healthy-looking value, while time() minus this one keeps growing. 0
+	// means no head since the process started.
+	LastHeadTimestamp prometheus.Gauge
 }
 
 // NewIndexerMetrics builds an IndexerMetrics whose collectors are
@@ -241,11 +249,15 @@ func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 		}),
 		ConfidenceFinalizedHeight: f.NewGauge(prometheus.GaugeOpts{
 			Name: "ledgerlake_confidence_finalized_height",
-			Help: "Highest block height named by the connected node's own \"finalized\" tag as of the last confidence promotion pass. Rows at or below this height are immutable.",
+			Help: "Highest block height named by the connected node's own \"finalized\" tag as of the last confidence promotion pass. Rows promoted up to this height are immutable.",
 		}),
 		ConsecutiveFailures: f.NewGauge(prometheus.GaugeOpts{
 			Name: "ledgerlake_ingestor_consecutive_failures",
 			Help: "Chain heads in a row the ingestor has failed to fully process, as of the most recently received head. 0 means the most recent head succeeded; a value that keeps climbing rather than resetting means the indexer is stalled, not merely behind.",
+		}),
+		LastHeadTimestamp: f.NewGauge(prometheus.GaugeOpts{
+			Name: "ledgerlake_last_head_timestamp_seconds",
+			Help: "Unix time the ingestor last received a chain head. 0 means none since start.",
 		}),
 	}
 }

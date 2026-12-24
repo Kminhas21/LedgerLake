@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"net/url"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
@@ -55,15 +57,19 @@ type Log struct {
 	Address     string
 	Topics      [4]string
 	Data        []byte
+	Removed     bool // the node reports the log as dropped by a reorg
 }
+
+// dialTimeout bounds New's websocket dial. A variable so tests can shorten it.
+var dialTimeout = rpcAttemptTimeout
 
 // Client talks to a Base node over two transports:
 //   - ws, a persistent WebSocket connection, needed later for subscribing
 //     to new blocks/logs as they arrive (a plain HTTP request/response
 //     cycle can't push events to us).
 //   - http, a plain JSON-RPC-over-HTTP client, used for one-off request
-//     calls like "give me block N" or "give me the logs between blocks
-//     X and Y". HTTP is simpler and more widely supported by RPC
+//     calls like "give me block N" or "give me the logs of block
+//     H". HTTP is simpler and more widely supported by RPC
 //     providers for this kind of call, so we use it even though we also
 //     hold a WebSocket connection open.
 type Client struct {
@@ -82,29 +88,49 @@ type Client struct {
 	// retrier.effective -- so a *Client built without New (as
 	// client_test.go's TestBlockByTag_RejectsUnknownTag does) still works.
 	retry retrier
+
+	// redact strips the RPC URLs' secrets from every error (see redact.go).
+	redact redactor
 }
 
 // New connects to a Base node's WebSocket and HTTP RPC endpoints and
 // returns a ready-to-use Client. Both URLs are required: an empty URL
 // means the caller forgot to configure it, so we fail fast instead of
 // silently limping along with half a client.
+//
+// Errors from New and from every Client method keep at most the scheme and host
+// of an RPC URL, so they are safe to log.
 func New(ctx context.Context, wsURL, httpURL string) (*Client, error) {
 	if wsURL == "" || httpURL == "" {
 		return nil, fmt.Errorf("chain: empty RPC URL")
 	}
 
-	ws, err := rpc.DialWebsocket(ctx, wsURL, "")
+	var redact redactor
+	for _, u := range []struct{ name, raw string }{{"ws", wsURL}, {"http", httpURL}} {
+		// The parse error is dropped on purpose: it quotes pieces of the URL.
+		if _, err := url.Parse(u.raw); err != nil {
+			return nil, fmt.Errorf("chain: malformed %s URL", u.name)
+		}
+		redact.add(u.raw)
+	}
+	// Longest first across both URLs: a shorter part must not split a longer one.
+	slices.SortFunc(redact, func(a, b string) int { return len(b) - len(a) })
+
+	// The deadline covers the handshake only; the connection outlives dialCtx.
+	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+	ws, err := rpc.DialWebsocket(dialCtx, wsURL, "")
 	if err != nil {
-		return nil, fmt.Errorf("chain: dial ws: %w", err)
+		return nil, redact.wrap(fmt.Errorf("chain: dial ws: %w", err))
 	}
 
 	httpClient, err := ethclient.DialContext(ctx, httpURL)
 	if err != nil {
 		ws.Close()
-		return nil, fmt.Errorf("chain: dial http: %w", err)
+		return nil, redact.wrap(fmt.Errorf("chain: dial http: %w", err))
 	}
 
-	return &Client{ws: ws, http: httpClient, retry: newRetrier()}, nil
+	return &Client{ws: ws, http: httpClient, retry: newRetrier(), redact: redact}, nil
 }
 
 // Close releases both underlying RPC connections. Safe to call once; not
@@ -121,13 +147,13 @@ func (c *Client) Close() {
 // LatestBlock returns the chain's current head block.
 func (c *Client) LatestBlock(ctx context.Context) (*Block, error) {
 	var h *types.Header
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		h, err = c.http.HeaderByNumber(ctx, nil) // nil block number means "latest" in ethclient
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("chain: latest header: %w", err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: latest header: %w", err))
 	}
 	return headerToBlock(h)
 }
@@ -135,13 +161,13 @@ func (c *Client) LatestBlock(ctx context.Context) (*Block, error) {
 // BlockByNumber returns the block header at height n.
 func (c *Client) BlockByNumber(ctx context.Context, n uint64) (*Block, error) {
 	var h *types.Header
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		h, err = c.http.HeaderByNumber(ctx, new(big.Int).SetUint64(n))
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("chain: block %d: %w", n, err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: block %d: %w", n, err))
 	}
 	return headerToBlock(h)
 }
@@ -157,43 +183,46 @@ func (c *Client) BlockByNumber(ctx context.Context, n uint64) (*Block, error) {
 // rather than handing back whatever it currently has at that height.
 func (c *Client) BlockByHash(ctx context.Context, hash string) (*Block, error) {
 	var h *types.Header
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		h, err = c.http.HeaderByHash(ctx, common.HexToHash(hash))
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("chain: block %s: %w", hash, err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: block %s: %w", hash, err))
 	}
 	return headerToBlock(h)
 }
 
-// Logs fetches Uniswap V3 Swap event logs emitted by the pool at addr
-// between fromBlock and toBlock (both inclusive). It filters at the RPC
-// level using SwapEventTopic so the node only returns Swap logs, not
-// every event the pool contract emits.
+// Logs fetches Uniswap V3 Swap event logs emitted by the pool at addr in the
+// block with hash blockHash. It filters at the RPC level using SwapEventTopic
+// so the node only returns Swap logs, not every event the pool contract emits.
+//
+// The block is named by hash, not height (see BlockByHash): a backend that is
+// lagging or on another fork answers "unknown block" instead of returning some
+// other block's logs, or none.
 //
 // This uses ethclient's typed FilterLogs rather than hand-building the
-// eth_getLogs JSON arguments: FilterLogs takes care of encoding block
-// numbers, the address, and the topic filter correctly, which is easy to
-// get subtly wrong by hand (e.g. block numbers must be hex-encoded
-// strings, and topics is a nested array matching each topic position).
-func (c *Client) Logs(ctx context.Context, fromBlock, toBlock uint64, addr string) ([]Log, error) {
+// eth_getLogs JSON arguments: FilterLogs takes care of encoding the block
+// hash, the address, and the topic filter correctly, which is easy to get
+// subtly wrong by hand (e.g. topics is a nested array matching each topic
+// position).
+func (c *Client) Logs(ctx context.Context, blockHash, addr string) ([]Log, error) {
+	hash := common.HexToHash(blockHash)
 	query := ethereum.FilterQuery{
-		FromBlock: new(big.Int).SetUint64(fromBlock),
-		ToBlock:   new(big.Int).SetUint64(toBlock),
+		BlockHash: &hash,
 		Addresses: []common.Address{common.HexToAddress(addr)},
 		Topics:    [][]common.Hash{{common.HexToHash(SwapEventTopic)}},
 	}
 
 	var raw []types.Log
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		raw, err = c.http.FilterLogs(ctx, query)
 		return err
 	})
 	if err != nil {
-		return nil, fmt.Errorf("chain: getLogs %d-%d: %w", fromBlock, toBlock, err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: getLogs %s: %w", blockHash, err))
 	}
 
 	out := make([]Log, 0, len(raw))
@@ -269,16 +298,16 @@ func (c *Client) BlockByTag(ctx context.Context, tag BlockTag) (*Block, error) {
 		return nil, fmt.Errorf("chain: block tag %q is not one of %q/%q", tag, SafeTag, FinalizedTag)
 	}
 	var h *types.Header
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		h, err = c.http.HeaderByNumber(ctx, big.NewInt(num))
 		return err
 	})
 	if err != nil {
 		if errors.Is(err, ethereum.NotFound) {
-			return nil, fmt.Errorf("chain: tag %q: %w", tag, ErrTagUnsupported)
+			return nil, c.redact.wrap(fmt.Errorf("chain: tag %q: %w", tag, ErrTagUnsupported))
 		}
-		return nil, fmt.Errorf("chain: block tag %q: %w", tag, err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: block tag %q: %w", tag, err))
 	}
 	return headerToBlock(h)
 }
@@ -289,13 +318,13 @@ func (c *Client) BlockByTag(ctx context.Context, tag BlockTag) (*Block, error) {
 // actually the network the caller thinks it is.
 func (c *Client) ChainID(ctx context.Context) (uint64, error) {
 	var id *big.Int
-	err := c.retry.do(ctx, func() error {
+	err := c.retry.do(ctx, func(ctx context.Context) error {
 		var err error
 		id, err = c.http.ChainID(ctx)
 		return err
 	})
 	if err != nil {
-		return 0, fmt.Errorf("chain: chain id: %w", err)
+		return 0, c.redact.wrap(fmt.Errorf("chain: chain id: %w", err))
 	}
 	return id.Uint64(), nil
 }
@@ -340,9 +369,12 @@ func (c *Client) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, erro
 	// this call reuses go-ethereum's tested SubscribeNewHead logic
 	// instead of hand-building the "eth_subscribe"/"newHeads" RPC call.
 	wsClient := ethclient.NewClient(c.ws)
-	sub, err := wsClient.SubscribeNewHead(ctx, rawHeaders)
+	// The deadline covers the eth_subscribe call only, not the subscription.
+	subCtx, cancel := context.WithTimeout(ctx, c.retry.effective().attemptTimeout)
+	defer cancel()
+	sub, err := wsClient.SubscribeNewHead(subCtx, rawHeaders)
 	if err != nil {
-		return nil, fmt.Errorf("chain: subscribe newHeads: %w", err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: subscribe newHeads: %w", err))
 	}
 
 	blocks := make(chan *Block, 16)
@@ -354,12 +386,12 @@ func (c *Client) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, erro
 			case <-ctx.Done():
 				return
 			case err := <-sub.Err():
-				errCh <- err
+				errCh <- c.redact.wrap(err)
 				return
 			case h := <-rawHeaders:
 				b, err := headerToBlock(h)
 				if err != nil {
-					errCh <- err
+					errCh <- c.redact.wrap(err)
 					return
 				}
 				blocks <- b
@@ -418,5 +450,6 @@ func convertLog(l types.Log) Log {
 		Address:     l.Address.Hex(),
 		Topics:      topics,
 		Data:        l.Data,
+		Removed:     l.Removed,
 	}
 }

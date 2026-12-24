@@ -27,12 +27,13 @@ const DefaultPromotionInterval = 1 * time.Minute
 
 // TagFetcher is the subset of *Client the confidence promoter depends on:
 // asking the connected node what its own "safe" and "finalized" tags
-// currently point at. A dedicated interface, mirroring BlockFetcher and
+// currently point at, and which block it has at a height below them. A dedicated interface, mirroring BlockFetcher and
 // RPCClient's own pattern elsewhere in this package, lets
 // ConfidencePromoter's tests drive it against a fake node instead of a
 // live Base RPC endpoint.
 type TagFetcher interface {
 	BlockByTag(ctx context.Context, tag BlockTag) (*Block, error)
+	BlockByNumber(ctx context.Context, n uint64) (*Block, error)
 }
 
 var _ TagFetcher = (*Client)(nil)
@@ -41,6 +42,16 @@ var _ TagFetcher = (*Client)(nil)
 // "safe" and "finalized" block tags and advances swap_events/blocks
 // confidence tiers in Postgres to match — see store.PromoteConfidence for
 // the SQL and its monotonic, canonical-only guards.
+//
+// # Anchored on a hash, not a height
+//
+// The store can hold a losing fork without knowing it: after a restart, the
+// first pass runs before any head has revealed a reorg that happened while the
+// indexer was down. Promoting that fork by height would finalize it, and a
+// finalized row can never be orphaned, so the pipeline would halt on every
+// start. Each tier is therefore promoted only from a stored block whose hash
+// the node confirms. A tier with no such block is skipped and logged; the
+// pass after ingestion has resolved the reorg picks it up.
 //
 // # Watermarks, not a confirmation count
 //
@@ -69,6 +80,10 @@ type ConfidencePromoter struct {
 	fetcher TagFetcher
 	logger  *slog.Logger
 	metrics *metrics.IndexerMetrics
+
+	// anchored is set once any tier has been anchored. Until then a skipped
+	// tier is expected: a fresh database starts above the node's tags.
+	anchored bool
 }
 
 // NewConfidencePromoter builds a ConfidencePromoter. A nil logger falls
@@ -88,9 +103,9 @@ func (p *ConfidencePromoter) SetMetrics(m *metrics.IndexerMetrics) {
 	p.metrics = m
 }
 
-// RunPromotion performs exactly one promotion pass: fetch both tags, then
-// advance confidence tiers for both tables in a single transaction so they
-// can never disagree about a height.
+// RunPromotion performs exactly one promotion pass: fetch both tags, pick
+// the block that anchors each, then advance confidence tiers for both tables in
+// a single transaction so they can never disagree about a height.
 //
 // It returns an error rather than swallowing one — Run below is what
 // decides a failed pass must not be fatal to the caller; this method gives
@@ -110,15 +125,55 @@ func (p *ConfidencePromoter) RunPromotion(ctx context.Context) error {
 		return fmt.Errorf("chain: confidence promotion: fetch finalized tag: %w", err)
 	}
 
+	// The highest height with no hole below it. Rows above a hole are about to
+	// be discarded or refilled, so promotion never looks past it.
+	var top uint64
+	err = p.store.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		top, err = store.PromotionTop(ctx, tx)
+		return err
+	})
+	if err != nil {
+		return fmt.Errorf("chain: confidence promotion: %w", err)
+	}
+	safe, err := p.anchor(ctx, safeBlock, top)
+	if err != nil {
+		return err
+	}
+	finalized, err := p.anchor(ctx, finalizedBlock, top)
+	if err != nil {
+		return err
+	}
+
 	var result store.PromotionResult
 	err = p.store.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		result, err = store.PromoteConfidence(ctx, tx, safeBlock.Number, finalizedBlock.Number)
+		result, err = store.PromoteConfidence(ctx, tx, safe, finalized)
 		return err
 	})
 	if err != nil {
 		return fmt.Errorf("chain: confidence promotion: safe=%d finalized=%d: %w",
 			safeBlock.Number, finalizedBlock.Number, err)
+	}
+	skipLevel := slog.LevelInfo
+	if p.anchored {
+		skipLevel = slog.LevelWarn
+	}
+	p.anchored = p.anchored || result.SafeAnchored || result.FinalizedAnchored
+	for _, tier := range []struct {
+		name     string
+		anchored bool
+		anchor   store.Anchor
+	}{{"safe", result.SafeAnchored, safe}, {"finalized", result.FinalizedAnchored, finalized}} {
+		if !tier.anchored {
+			p.logger.Log(ctx, skipLevel, "confidence promotion skipped: the store does not hold the node's block",
+				"tier", tier.name, "block", tier.anchor.Number, "node_hash", tier.anchor.Hash)
+		}
+	}
+
+	if result.StoppedAbove > 0 {
+		p.logger.Warn("confidence promotion stopped at a block that does not link to the one below; older blocks stay unfinalized",
+			"block", result.StoppedAbove)
 	}
 
 	// Recorded only after the transaction has committed — the same
@@ -137,6 +192,19 @@ func (p *ConfidencePromoter) RunPromotion(ctx context.Context) error {
 		"swap_events_to_safe", result.SwapEventsPromotedToSafe,
 		"swap_events_to_finalized", result.SwapEventsPromotedToFinalized)
 	return nil
+}
+
+// anchor picks the block to promote a tier from: the tag itself, or the node's
+// block at top, the highest usable stored height, while the store is behind.
+func (p *ConfidencePromoter) anchor(ctx context.Context, tag *Block, top uint64) (store.Anchor, error) {
+	b := tag
+	if top > 0 && tag.Number > top { // top is 0 for an empty store, where nothing can match
+		var err error
+		if b, err = p.fetcher.BlockByNumber(ctx, top); err != nil {
+			return store.Anchor{}, fmt.Errorf("chain: confidence promotion: fetch block %d: %w", top, err)
+		}
+	}
+	return store.Anchor{Number: b.Number, Hash: b.Hash}, nil
 }
 
 // Run polls RunPromotion on interval until ctx is cancelled, then returns.

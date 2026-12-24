@@ -193,6 +193,14 @@ no promoting against whichever tag resolved — and a failed pass is logged
 while the loop keeps ticking, because ingestion is the critical path and
 promotion is catch-up work.
 
+A tag says which block the node will not reorg, not that the store holds that
+block. After a restart the stored tip may be a fork that lost while the indexer
+was down, and finalizing it would make the reorg unresolvable. So each tier is
+anchored on a hash: the node's block at the tag, or at the top of the contiguous
+stored run when the store is behind, must be the one stored at that height, and
+promotion reaches down only as far as the parent hashes link. Otherwise that tier
+promotes nothing, logs it, and the next pass tries again.
+
 `store.PromoteConfidence` advances both tables for the same range in one
 transaction, so they can never disagree about a height, and the same
 DML-predicate discipline as `MarkOrphaned` keeps promotion monotonic: a node
@@ -330,6 +338,7 @@ cmd/indexer  :9100   ledgerlake_reorgs_detected_total{depth_bucket=}   counter
                      ledgerlake_confidence_safe_height                 gauge
                      ledgerlake_confidence_finalized_height            gauge
                      ledgerlake_ingestor_consecutive_failures          gauge
+                     ledgerlake_last_head_timestamp_seconds            gauge
 ```
 
 Four decisions worth naming. `ledgerlake_view_rollout_pct` is *absent* rather
@@ -342,7 +351,10 @@ on `:9100` is logged loudly while ingestion continues: instrumentation never
 gains the power to stop the indexer. And
 `ledgerlake_ingestor_consecutive_failures` exists because lag alone cannot
 tell a draining backlog from a wedge — both leave lag elevated, only a wedge
-leaves this nonzero.
+leaves this nonzero. Neither moves if heads stop arriving at all, so
+`ledgerlake_last_head_timestamp_seconds` records the last one: alert on
+`time() - ledgerlake_last_head_timestamp_seconds > 120`. The indexer also gives
+every RPC attempt 15s, and resubscribes after 60s without a head.
 
 `prometheus.yml` scrapes both targets, and `grafana/provisioning/` wires the
 datasource and the dashboard into the Grafana service in
@@ -427,12 +439,10 @@ HTTP answers point queries. There is no `CHAIN_ID` variable — the indexer
 verifies it is talking to 8453 against the live connection at startup, and a
 check against the node itself cannot be fooled by a stale config value.
 
-**`Client.Logs` takes a block range but is only ever called with one block.**
-Alchemy's free tier caps `eth_getLogs` at 10 blocks (`-32600`); the sole call
-site always passes `fromBlock == toBlock` and backfill loops per block, so
-the indexer is free-tier-safe by construction rather than by an explicit
-check. Fragile in one specific way: "optimizing" backfill into a wide range
-query would work in testing and fail on the first gap wider than 10.
+**`Client.Logs` asks for one block, by hash.** A backend that is lagging or on
+another fork answers "unknown block", which is retried on the next head, rather
+than returning a different block's logs or none. It is also one block per
+`eth_getLogs`, inside Alchemy's free-tier cap of 10 (`-32600`).
 
 ---
 
