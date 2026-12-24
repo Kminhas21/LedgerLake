@@ -439,13 +439,13 @@ func TestListViewOutput_ReorgInvalidatedWindowIsAbsentNotZero(t *testing.T) {
 		v, ok := row["value"].(string)
 		require.True(t, ok, "value is rendered as text, matching internal/query's NUMERIC-as-text convention")
 		assert.NotEqual(t, "0", v, "a real window's value must never be confused with a zero-filled gap")
-	}
 
-	// Explicitly: the response body must not contain a window_end for the
-	// missing minute anywhere, in any form -- there is no gap-filling code
-	// path here to regress, but this pins the observable contract even if
-	// one is added later without updating this test.
-	assert.NotContains(t, rec.Body.String(), base.Add(time.Minute).Format(time.RFC3339))
+		// Compared as instants: the rendered offset follows the process's
+		// time zone.
+		start, err := time.Parse(time.RFC3339Nano, row["window_start"].(string))
+		require.NoError(t, err)
+		assert.False(t, start.Equal(base.Add(time.Minute)), "no row may stand in for the missing window")
+	}
 }
 
 // readViewState reads back one view version's status and rollout_pct with
