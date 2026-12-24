@@ -270,6 +270,7 @@ malformed timestamps, NUL bytes — are a 400, not a 500.
 **`/query` is a hand-written recursive-descent parser** over exactly one
 statement shape — no `OR`, parens, `ORDER BY`, joins or aggregates — with
 results always ordered by `(block_number, log_index)`.
+`=` and `!=` on the address and hash columns ignore hex case.
 
 ```
 SELECT <cols | *> FROM swap_events [WHERE <col> <op> <lit> [AND ...]] [AS OF <block>]
