@@ -1,11 +1,16 @@
 package api
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -110,4 +115,42 @@ func TestEventsAndViews_BadValuesReturn400(t *testing.T) {
 			assertBadRequest(t, s, tc.method, tc.path, tc.body, tc.wantMsg)
 		})
 	}
+}
+
+// Postgres refuses a bad TimeZone with SQLSTATE 22023 while connecting. That is
+// our configuration, not the caller's value, and its text names the DB user,
+// database and host.
+func TestRunQuery_ConnectFailureWithDataExceptionCodeStaysFixed500(t *testing.T) {
+	openTestServer(t) // skips without a database, and holds the test lock
+	cfg, err := pgx.ParseConfig(os.Getenv("TEST_DATABASE_URL"))
+	require.NoError(t, err)
+	breakConnect := false
+	db := stdlib.OpenDB(*cfg, stdlib.OptionBeforeConnect(func(_ context.Context, c *pgx.ConnConfig) error {
+		if breakConnect {
+			c.RuntimeParams["timezone"] = "Mars/Base"
+		}
+		return nil
+	}))
+	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxIdleConns(0) // every statement connects afresh
+	s := NewServer(db, nil)
+	body := queryRequest{SQL: "SELECT block_number FROM swap_events"}
+
+	rec := doRequest(s, http.MethodPost, "/query", jsonBody(t, body)) // primes the schema cache
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	breakConnect = true
+	rec = doRequest(s, http.MethodPost, "/query", jsonBody(t, body))
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	var got errorBody
+	decodeBody(t, rec, &got)
+	assert.Equal(t, genericServerError, got.Error)
+}
+
+// jsonb refuses a number beyond NUMERIC's range; no escape check would catch it.
+func TestRegisterView_OversizedNumberInParamsReturns400(t *testing.T) {
+	s := openTestServer(t)
+	assertBadRequest(t, s, http.MethodPost, "/views",
+		map[string]any{"view_name": "a", "kind": "price", "params": json.RawMessage(`{"p":1e200000}`)}, "params")
 }

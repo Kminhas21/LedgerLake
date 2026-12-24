@@ -47,7 +47,9 @@ var errUnknownColumn = errors.New("unknown column")
 // comparing the wrong kind of literal against a column's type, and so on —
 // as distinct from a failure talking to the database (a dropped connection,
 // swap_events itself missing, a scan error). Every such validation error
-// plan() produces is wrapped in this sentinel.
+// plan() produces is wrapped in this sentinel, as is a value only Postgres
+// could judge and refused (see executionError); that error carries Postgres's
+// own message, which reaches the caller.
 //
 // It exists for the HTTP layer built on top of this package
 // (internal/api/query_handler.go): that layer has to answer "is this a 400
@@ -59,7 +61,7 @@ var errUnknownColumn = errors.New("unknown column")
 // way to tell the two apart from outside this package would be matching on
 // message text, which silently breaks the moment a message here is
 // reworded. ErrTooManyRows is already this package's other sentinel in the
-// same spirit; this one covers everything plan() itself can refuse.
+// same spirit; this one covers every refusal of the query itself.
 var ErrInvalidQuery = errors.New("query: invalid query")
 
 // columnType is how a column behaves in a comparison. It is coarser than the
@@ -347,16 +349,26 @@ func Execute(ctx context.Context, db *sql.DB, q *Query) ([]map[string]interface{
 
 // IsDataException reports whether Postgres refused a value (SQLSTATE class 22:
 // bad timestamp, unknown time zone, overflow), which is the caller's mistake.
+// A refusal while connecting is ours whatever its code, so it never counts.
 func IsDataException(err error) bool {
+	return dataException(err) != nil
+}
+
+func dataException(err error) *pgconn.PgError {
+	var connErr *pgconn.ConnectError
 	var pgErr *pgconn.PgError
-	return errors.As(err, &pgErr) && strings.HasPrefix(pgErr.Code, "22")
+	if errors.As(err, &connErr) || !errors.As(err, &pgErr) || !strings.HasPrefix(pgErr.Code, "22") {
+		return nil
+	}
+	return pgErr
 }
 
 // executionError is the backstop behind plan(): a value only Postgres can judge
 // (timestamps have too many spellings to check here) is still an invalid query.
 func executionError(step string, err error) error {
-	if IsDataException(err) {
-		return fmt.Errorf("%w: %w", ErrInvalidQuery, err)
+	if pgErr := dataException(err); pgErr != nil {
+		// Message only: the wrapped driver error is not written for a caller.
+		return fmt.Errorf("%w: %s", ErrInvalidQuery, pgErr.Message)
 	}
 	return fmt.Errorf("query: %s: %w", step, err)
 }
