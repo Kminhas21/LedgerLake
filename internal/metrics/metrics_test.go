@@ -79,8 +79,12 @@ func TestNewIndexerMetrics_ReorgsDetected_IncrementsPerLabel(t *testing.T) {
 	want := `
 		# HELP ledgerlake_reorgs_detected_total Total number of chain reorganizations this indexer has detected and resolved, by depth_bucket.
 		# TYPE ledgerlake_reorgs_detected_total counter
+		ledgerlake_reorgs_detected_total{depth_bucket="0"} 0
 		ledgerlake_reorgs_detected_total{depth_bucket="1"} 2
 		ledgerlake_reorgs_detected_total{depth_bucket="2-5"} 1
+		ledgerlake_reorgs_detected_total{depth_bucket="6-20"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="21-64"} 0
+		ledgerlake_reorgs_detected_total{depth_bucket="65+"} 0
 	`
 	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(want), "ledgerlake_reorgs_detected_total"))
 }
