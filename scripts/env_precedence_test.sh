@@ -37,7 +37,7 @@ check() { # name, expected DSN, script, [VAR=value...]
 }
 
 scripts=("$@")
-[ $# -gt 0 ] || scripts=(migrate.sh)
+[ $# -gt 0 ] || scripts=(migrate.sh run_local.sh)
 for s in "${scripts[@]}"; do
   check "caller's DATABASE_URL wins over .env" postgres://caller/db "$s" DATABASE_URL=postgres://caller/db
   check ".env is used when the caller supplies nothing" postgres://dotenv/db "$s"
