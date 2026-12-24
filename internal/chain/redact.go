@@ -17,8 +17,8 @@ var urlInText = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/?#\s"]*@)?
 // scheme in front, e.g. in a provider's error body.
 type redactor []string
 
-// add records rawURL's secret parts. A whole path must be added before its
-// segments so that it is replaced first.
+// add records rawURL's secret parts. New sorts them longest first, so a whole
+// path is replaced before its segments.
 //
 // shortcut: single parts under 8 characters are not matched on their own, so
 // that "v2" does not blank unrelated text; lower it if a provider issues keys

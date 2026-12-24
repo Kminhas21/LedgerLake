@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/big"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/ethereum/go-ethereum"
@@ -108,6 +109,8 @@ func New(ctx context.Context, wsURL, httpURL string) (*Client, error) {
 		}
 		redact.add(u.raw)
 	}
+	// Longest first across both URLs: a shorter part must not split a longer one.
+	slices.SortFunc(redact, func(a, b string) int { return len(b) - len(a) })
 
 	ws, err := rpc.DialWebsocket(ctx, wsURL, "")
 	if err != nil {

@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -132,4 +134,36 @@ func TestClient_SubscriptionErrorsAreRedacted(t *testing.T) {
 	_, err = c.SubscribeNewHeads(context.Background()) // on the now-dead connection
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), fakeKey)
+}
+
+// The websocket path is registered first and is a suffix of the HTTP path.
+func TestClient_LongestPathIsRedactedFirst(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unknown key "+r.URL.Path, http.StatusForbidden)
+	}))
+	defer srv.Close()
+	ws := strings.TrimSuffix(wsServer(t), fakePath) + "/v3/FAKE"
+	c, err := New(context.Background(), ws, srv.URL+"/ws/v3/FAKE")
+	require.NoError(t, err)
+	defer c.Close()
+
+	_, err = c.ChainID(context.Background())
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "unknown key REDACTED")
+}
+
+func TestClient_BlockByTag_NullAnswerIsStillErrTagUnsupported(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ ID json.RawMessage }
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":null}`, req.ID)
+	}))
+	defer srv.Close()
+	c, err := New(context.Background(), wsServer(t), srv.URL+fakePath)
+	require.NoError(t, err)
+	defer c.Close()
+
+	_, err = c.BlockByTag(context.Background(), FinalizedTag)
+	assert.ErrorIs(t, err, ErrTagUnsupported)
 }
