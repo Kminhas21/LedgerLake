@@ -240,7 +240,7 @@ puts it behind whatever the environment already provides.
 GET  /health                          liveness (does not touch the DB, on purpose)
 GET  /metrics                         Prometheus — API-side collectors only
 GET  /events                          most recent canonical swaps, newest first (cap 100)
-GET  /events/{as_of_block}            canonical chain truncated at a height, oldest first
+GET  /events/{as_of_block}            canonical chain truncated at a height, oldest first (max 10,000 rows)
 GET  /tables/{name}                   row count, plus latest commit for swap_events
 GET  /reorgs                          commit_log rows with operation rollback|restore
 GET  /views                           every registered view version and its rollout state
@@ -257,6 +257,10 @@ indistinguishably); and **`/events` and `/events/{as_of_block}` return
 different column sets** — `/events` omits `sender` and `liquidity`, both omit
 `parent_hash`, `ingested_at`, `confidence` and `status`, and they sort in
 opposite directions. Use `POST /query` for a specific projection.
+
+`/events/{as_of_block}` and `/query` refuse, with a 400, any result above
+10,000 rows rather than truncating it; narrow with `POST /query` and a
+`block_number` range.
 
 Every non-2xx is `{"error": "..."}` with a matching status — including an
 unrecovered panic, which is why this package carries its own recovery
