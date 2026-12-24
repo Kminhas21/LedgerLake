@@ -39,13 +39,16 @@ fi
 # Exported (not just sourced) so migrate.sh, invoked as a separate process
 # below, sees the same values without this script having to pass them
 # explicitly -- and so DATABASE_URL is available for the "Ready" message at
-# the end.
+# the end. A DATABASE_URL the caller already exported wins over .env's, the
+# same rule migrate.sh follows.
+caller_database_url="${DATABASE_URL:-}"
 set -a
 # shellcheck disable=SC1091
 source .env
 set +a
+DATABASE_URL="${caller_database_url:-${DATABASE_URL:-}}"
 
-: "${DATABASE_URL:?DATABASE_URL missing from .env -- .env.example should have set it; did something delete the line?}"
+: "${DATABASE_URL:?DATABASE_URL is not set and .env has none -- .env.example should have set it; did something delete the line?}"
 
 # --- bring up postgres ---------------------------------------------------
 #
@@ -165,7 +168,7 @@ cat <<EOF
 Ready.
 
 The database is up and migrated:
-  - Postgres:    localhost:5432  (from .env: ${redacted_dsn})
+  - Postgres:    localhost:5432  (DATABASE_URL: ${redacted_dsn})
 EOF
 
 if [ "${monitoring_ok}" = true ]; then
