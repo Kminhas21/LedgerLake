@@ -2429,3 +2429,126 @@ func TestIndexer_RecoveryRefillsFromItsOwnResumePoint(t *testing.T) {
 	require.NoError(t, ix.Pipeline.Halted())
 	assertConvergedOn(t, s, forkC)
 }
+
+// Refusals count only while they are consecutive. The first lag here ends just
+// short of recovery; a later one at the same height starts from zero.
+func TestIndexer_ASuccessfulRefillForgetsEarlierRefusals(t *testing.T) {
+	_, fetcher, s := newTestPipeline(t, 64)
+	client := newFakeRPCClient()
+	ix := newIndexerOn(t, s, client, fetcher)
+	ingestCanonical(t, ix, client, 5)
+	feed := newHeadFeed(t, ix)
+
+	for _, fork := range [][]*Block{
+		chainOf(forkBlock, 4, 5, canonicalHash(3)),
+		chainOf(altForkBlock, 4, 5, canonicalHash(3)),
+	} {
+		serveFork(client, fetcher, fork...)
+		require.NoError(t, feed.send(fork[1]))
+
+		client.addBlock(pipelineBlock(4))
+		for range 45 { // nine seconds
+			require.ErrorIs(t, feed.send(fork[1]), ErrStaleBlock)
+		}
+		require.Equal(t, fork[1].Hash, blockHashAt(t, s, 5), "a lagging node must not cost the tip")
+		client.addBlock(fork[0])
+		require.NoError(t, feed.send(fork[1]))
+		assertConvergedOn(t, s, fork)
+	}
+	assert.Equal(t, 2, countRows(t, s, "SELECT count(*) FROM commit_log WHERE operation = 'rollback'"),
+		"the two reorgs, and no recovery")
+}
+
+// The promoter runs beside the ingestor, so its passes land in the middle of a
+// recovery. Every recovery here waits for a pass to start before it opens its
+// transaction, and the passes run back to back.
+func TestIndexer_RecoveryAndPromotionRunConcurrently(t *testing.T) {
+	const rounds = 20
+	_, fetcher, s := newTestPipeline(t, 64)
+	client := newFakeRPCClient()
+	node := newFakeTagFetcher().set(SafeTag, 3).set(FinalizedTag, 2)
+
+	recoveries := 0
+	logger := slog.New(&onRecordHandler{
+		msg: "recorded history keeps contradicting the node; recovering from the store",
+		fn: func(slog.Record) {
+			recoveries++
+			seen := node.callCount(SafeTag)
+			for deadline := time.Now().Add(5 * time.Second); node.callCount(SafeTag) == seen; time.Sleep(50 * time.Microsecond) {
+				if time.Now().After(deadline) {
+					t.Error("no promotion pass started")
+					return
+				}
+			}
+		},
+	})
+	ix := NewIndexer(s, client, fetcher, testPoolAddr, 64, logger)
+	ingestCanonical(t, ix, client, 3)
+	feed := newHeadFeed(t, ix)
+	final := chainOf(func(n uint64, _ string) *Block { return pipelineBlock(n) }, 1, 3, "")
+	node.serve(final...)
+
+	promoter := NewConfidencePromoter(s, node, testLogger())
+	ctx := context.Background()
+	stop, done := make(chan struct{}), make(chan error, 1)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				done <- nil
+				return
+			default:
+			}
+			if err := promoter.RunPromotion(ctx); err != nil {
+				done <- err
+				return
+			}
+		}
+	}()
+
+	for range rounds {
+		base := final[len(final)-1]
+		h := base.Number
+		original := func(n uint64, parent string) *Block {
+			b := pipelineBlock(n)
+			b.ParentHash = parent
+			return b
+		}
+		forkA := chainOf(original, h+1, h+2, base.Hash)
+		forkB := chainOf(forkBlock, h+1, h+2, base.Hash)
+		forkC := chainOf(altForkBlock, h+1, h+6, base.Hash)
+
+		serveFork(client, fetcher, forkA...)
+		for _, b := range forkA {
+			require.NoError(t, feed.send(b))
+		}
+		serveFork(client, fetcher, forkB...)
+		require.NoError(t, feed.send(forkB[1]))
+
+		// From here the node's tags are on the winning fork, above the hole.
+		serveFork(client, fetcher, forkC...)
+		node.serve(forkC...).setBlock(SafeTag, forkC[5]).setBlock(FinalizedTag, forkC[4])
+		require.ErrorIs(t, feed.send(forkC[2]), ErrStaleBlock)
+		require.ErrorIs(t, feed.send(forkC[3]), ErrStaleBlock)
+		feed.now = feed.now.Add(recoverAfter)
+		require.ErrorIs(t, feed.send(forkC[4]), ErrStaleBlock)
+		require.NoError(t, feed.send(forkC[5]), "the head after a recovery must refill everything")
+		final = append(final, forkC...)
+	}
+
+	close(stop)
+	require.NoError(t, <-done, "no promotion pass may fail")
+	require.NoError(t, ix.Pipeline.Halted())
+	require.Equal(t, rounds, recoveries)
+	assertConvergedOn(t, s, final)
+	assert.Equal(t, 0, countRows(t, s,
+		"SELECT count(*) FROM swap_events WHERE status = 'orphaned' AND confidence <> 'unsafe'"),
+		"no block that lost may ever have been promoted")
+
+	require.NoError(t, promoter.RunPromotion(ctx))
+	tip := final[len(final)-1].Number
+	for _, table := range []string{"blocks", "swap_events"} {
+		assert.Equal(t, int(tip-1), countRows(t, s, "SELECT count(*) FROM "+table+" WHERE confidence = 'finalized'"), table)
+		assert.Equal(t, 1, countRows(t, s, "SELECT count(*) FROM "+table+" WHERE confidence = 'safe'"), table)
+	}
+}
