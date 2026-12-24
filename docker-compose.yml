@@ -21,8 +21,8 @@ services:
     image: postgres:16
     # Pinned rather than left to compose's default ("<project>-postgres-1"):
     # this project already has exactly one dev Postgres, container
-    # ledgerlake-postgres, bound to host port 5432 and holding real data --
-    # every test in this repo talks to it. Naming this service's container
+    # ledgerlake-postgres, bound to host port 5432 and holding real data,
+    # next to the separate ledger_test database the test suite uses. Naming this service's container
     # the same thing means there is only ever one candidate container to
     # reason about, never a second "<project>-postgres-1" quietly bound to
     # the same port (which would fail to bind anyway) or, worse, bound to a

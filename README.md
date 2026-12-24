@@ -423,6 +423,16 @@ not-yet-finalized rows, so that promotion does not rescan finalized history.
 
 Each binary caps its database pool at 10 connections.
 
+### Upgrading an existing database
+
+Back up first: a Postgres container's data may be on an anonymous volume. Then
+stop the indexer and apply `migrations/005_unfinalized_indexes.up.sql`
+(`scripts/migrate.sh` does). The upgrade does not repair old data: a database
+where a losing block was already finalized still halts and needs manual repair,
+and rows stranded below a finalized block are only warned about. A container
+created before the ports moved to loopback keeps publishing on `0.0.0.0` until
+it is recreated.
+
 ---
 
 ## Configuration

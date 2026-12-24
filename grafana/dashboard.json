@@ -94,7 +94,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "short",
-          "noValue": "no scrape yet",
+          "noValue": "indexer not being scraped",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -122,7 +122,7 @@
         "orientation": "auto",
         "textMode": "auto",
         "colorMode": "background",
-        "graphMode": "area",
+        "graphMode": "none",
         "justifyMode": "auto"
       },
       "targets": [
@@ -132,6 +132,7 @@
             "type": "prometheus",
             "uid": "ledgerlake-prometheus"
           },
+          "instant": true,
           "expr": "ledgerlake_ingestor_consecutive_failures{job=\"indexer\"}",
           "legendFormat": "consecutive failures"
         }
@@ -141,7 +142,7 @@
       "id": 3,
       "type": "timeseries",
       "title": "Ingestion lag (blocks)",
-      "description": "ledgerlake_ingestion_lag_blocks{job=\"indexer\"} -- blocks pending strictly *ahead of* the head just processed, not seconds, not a backlog-to-catch-up count. 0 is the ordinary, healthy reading on Base's roughly one-block cadence. A single elevated reading is expected and self-resolving (a coalesced WebSocket notification); only a value that stays elevated across several consecutive heads is the real signal -- pair this with the stall-signal panel to tell \"draining a real backlog\" (this climbs, stall signal stays 0) from \"wedged\" (this climbs, stall signal climbs too). Gaps are left as gaps, not connected or zeroed.",
+      "description": "ledgerlake_ingestion_lag_blocks{job=\"indexer\"} -- blocks still to ingest before the newest head received (not counting that head), including heads queued behind slow processing; a count of blocks, not seconds. 0 is the ordinary, healthy reading on Base's roughly one-block cadence. A single elevated reading is expected and self-resolving (a coalesced WebSocket notification); only a value that stays elevated across several consecutive heads is the real signal -- pair this with the stall-signal panel to tell \"draining a real backlog\" (this climbs, stall signal stays 0) from \"wedged\" (this climbs, stall signal climbs too). Gaps are left as gaps, not connected or zeroed.",
       "datasource": {
         "type": "prometheus",
         "uid": "ledgerlake-prometheus"
@@ -317,6 +318,7 @@
             "uid": "ledgerlake-prometheus"
           },
           "expr": "ledgerlake_view_rollout_pct{job=\"api\"}",
+          "instant": true,
           "legendFormat": "{{view_name}} v{{version}}"
         }
       ]
@@ -378,7 +380,7 @@
       "fieldConfig": {
         "defaults": {
           "unit": "s",
-          "noValue": "no scrape yet",
+          "noValue": "indexer not being scraped",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -412,6 +414,7 @@
             "type": "prometheus",
             "uid": "ledgerlake-prometheus"
           },
+          "instant": true,
           "expr": "time() - ledgerlake_last_head_timestamp_seconds{job=\"indexer\"}",
           "legendFormat": "seconds since last head"
         }

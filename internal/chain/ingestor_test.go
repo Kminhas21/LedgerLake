@@ -819,10 +819,20 @@ func TestIngestionLag_ComputesBlocksBehindHead(t *testing.T) {
 	}
 }
 
+type hookSink struct {
+	*fakeSink
+	hook func(*Block)
+}
+
+func (s *hookSink) OnBlock(ctx context.Context, b *Block, logs []Log) error {
+	s.hook(b)
+	return s.fakeSink.OnBlock(ctx, b, logs)
+}
+
 // TestIngestor_ProcessBlock_SetsIngestionLagGauge drives processBlock (not
-// just the pure helper above) to prove the wiring: the gauge reflects, as
-// of the arriving head, how many blocks are still pending *ahead of* that
-// head -- so a head arriving after a real gap reports the width of the gap
+// just the pure helper above) to prove the wiring: the gauge reflects how many
+// blocks are still pending *ahead of* the newest head -- so while a head
+// arriving after a real gap is backfilled it reports the width of the gap
 // excluding the head itself, and both the very first head (a cold start)
 // and every ordinary, ungapped head afterward report the healthy baseline
 // of 0 -- not "0 only sometimes, 1 the rest of the time", which is what an
@@ -844,13 +854,19 @@ func TestIngestor_ProcessBlock_SetsIngestionLagGauge(t *testing.T) {
 	for n := uint64(2); n <= 9; n++ {
 		client.addBlock(&Block{Number: n, Hash: fmt.Sprintf("0xb%d", n), ParentHash: fmt.Sprintf("0xb%d", n-1)})
 	}
+	var atFirstDispatch float64
+	ing.sink = &hookSink{fakeSink: sink, hook: func(b *Block) {
+		if b.Number == 2 {
+			atFirstDispatch = testutil.ToFloat64(m.IngestionLag)
+		}
+	}}
 	// The cursor sits at 1; head 10 arrives directly (an 8-block gap --
 	// heights 2..9 -- the normal aftermath of a dropped WebSocket
 	// subscription; head 10 itself is not counted as part of the gap).
 	require.NoError(t, ing.processBlock(context.Background(),
 		&Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9", Timestamp: time.Now()}))
-	assert.Equal(t, float64(8), testutil.ToFloat64(m.IngestionLag),
-		"must report the gap as it stood when this head arrived, not the 0 this same call ends at")
+	assert.Equal(t, float64(8), atFirstDispatch, "the whole gap is pending when the backfill starts")
+	assert.Equal(t, float64(0), testutil.ToFloat64(m.IngestionLag), "and none of it once the backfill is done")
 
 	// The backfill above already caught the cursor up to 10 (dispatchBlock
 	// advances i.lastBlock as it goes), so the very next, ordinary head --
@@ -1157,4 +1173,50 @@ type subscribeOnly struct {
 func (s *subscribeOnly) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, error) {
 	defer s.subscribes.Add(1)
 	return s.client.SubscribeNewHeads(ctx)
+}
+
+// gatedSink holds every dispatch until release is closed.
+type gatedSink struct {
+	fakeSink
+	release chan struct{}
+}
+
+func (s *gatedSink) OnBlock(ctx context.Context, b *Block, logs []Log) error {
+	<-s.release
+	return s.fakeSink.OnBlock(ctx, b, logs)
+}
+
+// Queued heads are processed one at a time, each one past the cursor, so lag
+// has to be measured against the newest head received, not the one in hand.
+func TestIngestor_Run_LagCountsQueuedHeads(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &gatedSink{release: make(chan struct{})}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+	m := metrics.NewIndexerMetrics(prometheus.NewRegistry())
+	ing.SetMetrics(m)
+	ing.SeedCursor(10)
+	for n := 11; n <= 15; n++ {
+		client.blocksCh <- &Block{Number: uint64(n), Hash: fmt.Sprintf("0xb%d", n)}
+	}
+	runIngestor(t, ing)
+	release := sync.OnceFunc(func() { close(sink.release) })
+	t.Cleanup(release) // runs before the ingestor is stopped
+
+	lag := func() float64 { return testutil.ToFloat64(m.IngestionLag) }
+	assert.Eventually(t, func() bool { return lag() == 4 }, 2*time.Second, 5*time.Millisecond,
+		"newest head 15, cursor 10: 11..14 are pending before it")
+	release()
+	assert.Eventually(t, func() bool { b, _, _ := sink.snapshot(); return len(b) == 5 && lag() == 0 },
+		2*time.Second, 5*time.Millisecond)
+}
+
+func TestIngestor_RewindTo_ShowsInLagAtOnce(t *testing.T) {
+	ing := NewIngestor(newFakeRPCClient(), &fakeSink{}, "0xpool", testLogger())
+	m := metrics.NewIndexerMetrics(prometheus.NewRegistry())
+	ing.SetMetrics(m)
+	require.NoError(t, ing.processBlock(context.Background(), &Block{Number: 20, Hash: "0xb20"}))
+
+	ing.RewindTo(15)
+
+	assert.Equal(t, float64(4), testutil.ToFloat64(m.IngestionLag))
 }

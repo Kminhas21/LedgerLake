@@ -142,19 +142,19 @@ type IndexerMetrics struct {
 	// when the reorg *count* looks unremarkable.
 	RowsOrphaned prometheus.Counter
 
-	// IngestionLag reports, as of the most recently received chain head,
-	// how many blocks are still pending *before* that head -- that is,
-	// blocks strictly between the ingestor's cursor and the arriving head,
-	// not counting the head itself (see chain.ingestionLag). Zero is the
+	// IngestionLag reports how many blocks are still pending *before* the
+	// newest chain head received -- that is, blocks strictly between the
+	// ingestor's cursor and that head, queued or not yet seen, not counting
+	// the head itself (see chain.ingestionLag). Zero is the
 	// ordinary, healthy reading: on Base's normal single-block cadence a
 	// new head arrives exactly one block past the cursor, which has no
 	// blocks strictly between them, so a caught-up ingestor reads 0 on
 	// essentially every head, not merely "sometimes, between gaps". A
 	// non-zero value means at least one full block sits between what was
-	// already processed and what just arrived -- the gap a dropped
-	// WebSocket subscription, or a node coalescing several new heads into
-	// one notification, leaves behind, which the ingestor's own backfill
-	// loop is about to close before finishing this head. A single elevated
+	// already processed and the newest head -- heads queued behind slow
+	// processing, or the gap a dropped WebSocket subscription, or a node
+	// coalescing several new heads into one notification, leaves behind.
+	// It is updated as heads arrive and as each block lands. A single elevated
 	// reading is therefore expected and self-resolving, not an alert
 	// condition by itself; a value that stays elevated *across several
 	// consecutive heads* is the real signal, since that only happens when
@@ -241,7 +241,7 @@ func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 		}),
 		IngestionLag: f.NewGauge(prometheus.GaugeOpts{
 			Name: "ledgerlake_ingestion_lag_blocks",
-			Help: "Blocks between the chain tip most recently observed and the ingestor's own cursor.",
+			Help: "Blocks between the last block ingested and the newest chain head received, not counting that head.",
 		}),
 		ConfidenceSafeHeight: f.NewGauge(prometheus.GaugeOpts{
 			Name: "ledgerlake_confidence_safe_height",

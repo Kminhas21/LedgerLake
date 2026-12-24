@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -246,4 +247,34 @@ func TestMigration005_PostconditionRejectsAWrongShapedIndex(t *testing.T) {
 		err = execMigration(t, s, "005_unfinalized_indexes.up.sql")
 		assert.ErrorContains(t, err, "migration 005 did not take effect", create)
 	}
+}
+
+// A reorg writes swap_events and then blocks in one transaction. Applying 005
+// meanwhile must make one side wait, never deadlock: a deadlock aborts the
+// reorg and halts the indexer.
+func TestMigration005_DoesNotDeadlockAReorgInFlight(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.down.sql"))
+	t.Cleanup(func() { require.NoError(t, execMigration(t, s, "005_unfinalized_indexes.up.sql")) })
+
+	reorg, err := s.DB.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	defer func() { _ = reorg.Rollback() }()
+	_, err = reorg.ExecContext(ctx, "UPDATE swap_events SET status = status WHERE false")
+	require.NoError(t, err)
+
+	migrated := make(chan error, 1)
+	go func() { migrated <- execMigration(t, s, "005_unfinalized_indexes.up.sql") }()
+	require.Eventually(t, func() bool {
+		var waiting bool
+		err := s.DB.QueryRowContext(ctx,
+			"SELECT EXISTS (SELECT 1 FROM pg_locks WHERE NOT granted AND relation = 'swap_events'::regclass)").Scan(&waiting)
+		return err == nil && waiting
+	}, 5*time.Second, 10*time.Millisecond, "the migration never reached swap_events")
+
+	_, err = reorg.ExecContext(ctx, "DELETE FROM blocks WHERE false")
+	require.NoError(t, err)
+	require.NoError(t, reorg.Commit())
+	require.NoError(t, <-migrated)
 }

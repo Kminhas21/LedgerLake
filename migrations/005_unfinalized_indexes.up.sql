@@ -4,13 +4,20 @@
 --
 -- Re-runnable (IF NOT EXISTS), transactional and verified, as in 001-004.
 -- CREATE INDEX blocks writes to the table while it builds; CONCURRENTLY is not
--- possible inside a transaction.
+-- possible inside a transaction. Stop the indexer before applying this.
+-- Each index has its own transaction so that only one table is ever locked:
+-- the indexer locks these two in both orders (blocks first to append,
+-- swap_events first to reorg), so holding both could deadlock and halt it.
 --
 --   psql -v ON_ERROR_STOP=1 -f migrations/005_unfinalized_indexes.up.sql
 BEGIN;
 
 CREATE INDEX IF NOT EXISTS idx_blocks_unfinalized
   ON blocks(block_number) WHERE confidence <> 'finalized';
+
+COMMIT;
+BEGIN;
+
 CREATE INDEX IF NOT EXISTS idx_swap_events_unfinalized
   ON swap_events(block_number) WHERE confidence <> 'finalized';
 
