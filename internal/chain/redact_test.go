@@ -114,3 +114,22 @@ func TestClient_ResponseBodyEchoingThePathIsRedacted(t *testing.T) {
 	var httpErr rpc.HTTPError
 	assert.True(t, errors.As(err, &httpErr), "retry classification must still see the status")
 }
+
+func TestClient_SubscriptionErrorsAreRedacted(t *testing.T) {
+	c, err := New(context.Background(), wsServer(t), "http://"+refused)
+	require.NoError(t, err)
+	defer c.Close()
+
+	sub, err := c.SubscribeNewHeads(context.Background())
+	require.NoError(t, err)
+	select {
+	case err := <-sub.Err():
+		requireRedacted(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("subscription never failed")
+	}
+
+	_, err = c.SubscribeNewHeads(context.Background()) // on the now-dead connection
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), fakeKey)
+}

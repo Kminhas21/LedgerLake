@@ -358,7 +358,7 @@ func (c *Client) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, erro
 	wsClient := ethclient.NewClient(c.ws)
 	sub, err := wsClient.SubscribeNewHead(ctx, rawHeaders)
 	if err != nil {
-		return nil, fmt.Errorf("chain: subscribe newHeads: %w", err)
+		return nil, c.redact.wrap(fmt.Errorf("chain: subscribe newHeads: %w", err))
 	}
 
 	blocks := make(chan *Block, 16)
@@ -370,12 +370,12 @@ func (c *Client) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, erro
 			case <-ctx.Done():
 				return
 			case err := <-sub.Err():
-				errCh <- err
+				errCh <- c.redact.wrap(err)
 				return
 			case h := <-rawHeaders:
 				b, err := headerToBlock(h)
 				if err != nil {
-					errCh <- err
+					errCh <- c.redact.wrap(err)
 					return
 				}
 				blocks <- b
