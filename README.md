@@ -376,11 +376,15 @@ that still needed doing** — `IF NOT EXISTS` reporting success over a table
 with the wrong shape is exactly how a migrated-looking database turns out not
 to be one. `-v ON_ERROR_STOP=1` is not optional: without it `psql` exits 0
 even when a migration failed and rolled back. Both binaries then verify the
-schema at startup and refuse to run against a database missing a migration,
-naming the file to apply — because the failure that replaces is worse. A
-database missing `003` indexes happily until the first reorg that re-adopts an
-orphaned block, then halts with "reorg could not be persisted and cannot be
-replayed", pointing at the chain rather than at the migration nobody ran.
+schema at startup and refuse to run against a database missing a migration it
+needs (`001`–`004`), naming the file to apply — because the failure that
+replaces is worse. A database missing `003` indexes happily until the first
+reorg that re-adopts an orphaned block, then halts with "reorg could not be
+persisted and cannot be replayed", pointing at the chain rather than at the
+migration nobody ran. `005` is not checked: it only adds partial indexes over
+not-yet-finalized rows, so that promotion does not rescan finalized history.
+
+Each binary caps its database pool at 10 connections.
 
 ---
 
