@@ -1,5 +1,5 @@
 // Package metrics is LedgerLake's Prometheus instrumentation: the
-// collector types cmd/indexer and cmd/api build at startup, the machinery
+// collectors cmd/indexer and cmd/api register at startup, the machinery
 // for constructing them against an isolated registry in tests, and the
 // small amount of shared logic (bucketing a reorg's depth, exposing a
 // database-derived gauge, running a bare /metrics listener) that both
@@ -17,23 +17,17 @@
 // process holding it ever calls Inc/Add/Set -- only a *Vec stays invisible
 // until WithLabelValues is actually called. So if IndexerMetrics (which
 // only cmd/indexer's code ever writes to: reorgs, orphaned rows, ingestion
-// lag) and APIMetrics (which only cmd/api's code ever writes to: rollout
-// percentage) were fields on one struct built by one constructor, then
-// whichever binary called that constructor for its own purposes would also
-// register the *other* binary's fields -- and cmd/api's /metrics would
-// report ledgerlake_rows_orphaned_total pinned at zero forever, the exact
-// "worse than missing" failure mode this task's brief calls out for
-// metrics with no writer at all, just inflicted by architecture instead of
-// by omission.
+// lag) were registered as a side effect of something cmd/api also builds,
+// cmd/api's /metrics would report ledgerlake_rows_orphaned_total pinned at
+// zero forever, the exact "worse than missing" failure mode this task's
+// brief calls out for metrics with no writer at all, just inflicted by
+// architecture instead of by omission.
 //
-// The fix is the two structs below, each built by its own constructor
-// against a *prometheus.Registry the caller supplies, plus a
-// production-use default *per struct*, not one shared default. Those
-// per-struct defaults live in internal/chain and internal/api respectively
-// -- not in this package -- specifically so that constructing one can never
-// happen as a side effect of importing this package from the other
-// binary's dependency graph. See internal/chain's and internal/api's own
-// metrics.go for that wiring and the fuller reasoning.
+// So each binary registers only its own, against a *prometheus.Registry it
+// supplies: cmd/indexer builds IndexerMetrics (its production default lives
+// in internal/chain, not here, so importing this package never constructs
+// it), and cmd/api registers the database-backed collectors
+// RegisterCommitLogSize and RegisterViewRolloutPct against its own registry.
 //
 // # promauto.With(reg), not promauto.New*
 //
@@ -114,8 +108,8 @@ func NewRegistry() *prometheus.Registry {
 // IndexerMetrics holds every collector cmd/indexer's own process produces:
 // what it observed while following the chain and writing to Postgres. It
 // says nothing about view rollout state -- that is cmd/api's story to
-// tell, via APIMetrics -- because cmd/indexer's code never touches
-// materialized_views.
+// tell, via RegisterViewRolloutPct -- because cmd/indexer's code never
+// touches materialized_views.
 type IndexerMetrics struct {
 	// ReorgsDetected counts every chain reorganization this indexer has
 	// resolved, labelled by a bounded depth_bucket (see DepthBucket) rather
@@ -249,42 +243,6 @@ func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 	}
 }
 
-// APIMetrics holds the collector cmd/api's own process produces directly:
-// the rollout percentage of a materialized view version, moved only by an
-// operator calling POST /views/{name}/promote or /rollback. The
-// commit_log_size gauge is deliberately not a field here -- see
-// RegisterCommitLogSize's doc comment for why a *sql.DB-backed collector
-// cannot be part of a struct this package's production default constructs
-// before a database connection exists.
-type APIMetrics struct {
-	// ViewRolloutPct is the current rollout percentage of one
-	// (view_name, version), set when a promote lands and removed --not
-	// zeroed, removed -- the moment that version reaches 'rolled_back'.
-	// Removing rather than zeroing is what keeps the series count bounded:
-	// versions accumulate in materialized_views forever (it is this
-	// project's audit trail), but 'rolled_back' is a terminal state in
-	// this project's rollout state machine (internal/control's doc
-	// comment) -- a retired version never comes back, so there is never a
-	// reason to report a percentage for it again. A value of 0 here would
-	// be indistinguishable from "just registered, not yet promoted";
-	// absence is the only representation that does not lie about a version
-	// that was pulled.
-	ViewRolloutPct *prometheus.GaugeVec
-}
-
-// NewAPIMetrics builds an APIMetrics whose collectors are registered
-// against reg. See NewIndexerMetrics's doc comment -- the same reasoning
-// applies here, mirrored for cmd/api's own default in internal/api.
-func NewAPIMetrics(reg prometheus.Registerer) *APIMetrics {
-	f := promauto.With(reg)
-	return &APIMetrics{
-		ViewRolloutPct: f.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "ledgerlake_view_rollout_pct",
-			Help: "Current rollout percentage of one materialized view version. Absent once the version is rolled_back.",
-		}, []string{"view_name", "version"}),
-	}
-}
-
 // depthBucketBounds are the upper edges of every depth_bucket other than
 // the last, in ascending order, paired with the label DepthBucket returns
 // for a depth at or below that edge. The buckets are small and fixed by
@@ -364,12 +322,8 @@ type commitLogSizeCollector struct {
 
 // RegisterCommitLogSize registers a commit_log_size collector against reg.
 //
-// This is not a field on APIMetrics because it needs a *sql.DB, which does
-// not exist yet at the point production wiring builds the per-process
-// default (internal/api's package-level var runs at package init, before
-// main() has opened a database connection) -- so it is registered
-// explicitly, once, from cmd/api's own main() after the DB handle is
-// known. See that file for the call site.
+// It needs a *sql.DB, so it is registered explicitly, once, from cmd/api's
+// own main() after the DB handle is known. See that file for the call site.
 func RegisterCommitLogSize(reg prometheus.Registerer, db *sql.DB) error {
 	return reg.Register(&commitLogSizeCollector{db: db, timeout: commitLogQueryTimeout})
 }

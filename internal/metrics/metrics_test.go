@@ -128,37 +128,6 @@ func TestNewIndexerMetrics_ConfidenceHeights_SetIndependently(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------
-// APIMetrics
-// -----------------------------------------------------------------------
-
-// TestNewAPIMetrics_ViewRolloutPct_SetAndDeleteLabelValues proves the
-// collector both sets and removes a series for one (view_name, version)
-// label pair -- the two operations internal/api's PromoteView and
-// RollbackView actually call. Removal is asserted by gathering the whole
-// family and finding it empty, not by reading a zero value: DeleteLabelValues
-// makes the series stop existing, which is a different, stronger claim than
-// "reads back as 0".
-func TestNewAPIMetrics_ViewRolloutPct_SetAndDeleteLabelValues(t *testing.T) {
-	reg := prometheus.NewRegistry()
-	m := NewAPIMetrics(reg)
-
-	m.ViewRolloutPct.WithLabelValues("price", "1").Set(50)
-
-	want := `
-		# HELP ledgerlake_view_rollout_pct Current rollout percentage of one materialized view version. Absent once the version is rolled_back.
-		# TYPE ledgerlake_view_rollout_pct gauge
-		ledgerlake_view_rollout_pct{version="1",view_name="price"} 50
-	`
-	require.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(want), "ledgerlake_view_rollout_pct"),
-		"the series must exist, with the right value, after Set")
-
-	m.ViewRolloutPct.DeleteLabelValues("price", "1")
-
-	assert.NoError(t, testutil.GatherAndCompare(reg, strings.NewReader(""), "ledgerlake_view_rollout_pct"),
-		"the series must be entirely gone after DeleteLabelValues, not merely reset to zero")
-}
-
-// -----------------------------------------------------------------------
 // commit_log_size collector
 // -----------------------------------------------------------------------
 
