@@ -26,6 +26,9 @@ func confidenceOf(t *testing.T, s *Store, table string, n uint64) string {
 	return c
 }
 
+// anchorAt is the block seedChain stores at height n.
+func anchorAt(n uint64) Anchor { return Anchor{Number: n, Hash: newTestBlock(n).Hash} }
+
 // TestPromoteConfidence_TierBoundaryIsExact is the core off-by-one check
 // this task's spec calls out as the whole risk: a block exactly AT the
 // finalized head must be finalized (not merely safe), a block exactly AT
@@ -39,7 +42,7 @@ func TestPromoteConfidence_TierBoundaryIsExact(t *testing.T) {
 	var result PromotionResult
 	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
 		var err error
-		result, err = PromoteConfidence(ctx, tx, 11, 10) // safe=11, finalized=10
+		result, err = PromoteConfidence(ctx, tx, anchorAt(11), anchorAt(10)) // safe=11, finalized=10
 		return err
 	}))
 
@@ -77,10 +80,10 @@ func TestPromoteConfidence_TierBoundaryIsExact(t *testing.T) {
 func TestPromoteConfidence_NeverDemotesAFinalizedRow(t *testing.T) {
 	s := openTestStore(t)
 	ctx := context.Background()
-	seedChain(t, s, 1, 5)
+	seedChain(t, s, 1, 8)
 
 	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		_, err := PromoteConfidence(ctx, tx, 5, 3) // safe=5, finalized=3
+		_, err := PromoteConfidence(ctx, tx, anchorAt(5), anchorAt(3)) // safe=5, finalized=3
 		return err
 	}))
 	require.Equal(t, "finalized", confidenceOf(t, s, "blocks", 3),
@@ -95,7 +98,7 @@ func TestPromoteConfidence_NeverDemotesAFinalizedRow(t *testing.T) {
 	// height 3 is back in the safe UPDATE's range (3 <= 8) with a
 	// finalizedHeight (2) that no longer covers it.
 	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		_, err := PromoteConfidence(ctx, tx, 8, 2) // safe=8, finalized=2 (regressed)
+		_, err := PromoteConfidence(ctx, tx, anchorAt(8), anchorAt(2)) // safe=8, finalized=2 (regressed)
 		return err
 	}))
 
@@ -129,11 +132,15 @@ func TestPromoteConfidence_OrphanedRowsNeverPromoted(t *testing.T) {
 		"SELECT count(*) FROM blocks WHERE block_number = 2").Scan(&blocksCount))
 	require.Equal(t, 0, blocksCount, "MarkOrphaned must have removed the blocks row at height 2")
 
-	// A watermark that comfortably covers every height, at the finalized
-	// tier — the strongest possible promotion for the orphaned row's
-	// height, to prove "at any tier" rather than merely "not yet".
+	// The height is refilled by the block that won, so the finalized anchor
+	// covers it and its links are intact — the strongest possible promotion
+	// for the orphaned row's height, to prove "at any tier" rather than
+	// merely "not yet".
 	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		_, err := PromoteConfidence(ctx, tx, 3, 3)
+		if err := AppendBlock(ctx, tx, newTestBlock(2)); err != nil {
+			return err
+		}
+		_, err := PromoteConfidence(ctx, tx, anchorAt(3), anchorAt(3))
 		return err
 	}))
 
@@ -155,7 +162,7 @@ func TestPromoteConfidence_BlocksAndSwapEventsAgree(t *testing.T) {
 	seedChain(t, s, 1, 6)
 
 	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
-		_, err := PromoteConfidence(ctx, tx, 4, 2)
+		_, err := PromoteConfidence(ctx, tx, anchorAt(4), anchorAt(2))
 		return err
 	}))
 
@@ -182,7 +189,7 @@ func TestPromoteConfidence_LocksTablesInMarkOrphanedsOrder(t *testing.T) {
 		}
 		go func() {
 			promoted <- s.WithTx(ctx, func(tx *sql.Tx) error {
-				_, err := PromoteConfidence(ctx, tx, 3, 3)
+				_, err := PromoteConfidence(ctx, tx, anchorAt(3), anchorAt(3))
 				return err
 			})
 		}()
@@ -196,6 +203,52 @@ func TestPromoteConfidence_LocksTablesInMarkOrphanedsOrder(t *testing.T) {
 		return err
 	}), "the reorg must win")
 
-	require.NoError(t, <-promoted)
-	assert.Equal(t, "unsafe", confidenceOf(t, s, "swap_events", 3))
+	// The block promotion was anchored on is gone, so the pass must leave
+	// nothing behind: the swap rows below it were already written by then.
+	require.ErrorIs(t, <-promoted, ErrAnchorMoved)
+	for n := uint64(1); n <= 3; n++ {
+		assert.Equal(t, "unsafe", confidenceOf(t, s, "swap_events", n), "height %d", n)
+	}
+	assert.Equal(t, "unsafe", confidenceOf(t, s, "blocks", 2))
+}
+
+// Only the tier whose anchor is stored may promote.
+func TestPromoteConfidence_ForeignAnchorPromotesNothing(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedChain(t, s, 1, 4)
+
+	var result PromotionResult
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		result, err = PromoteConfidence(ctx, tx, Anchor{Number: 4, Hash: "0xother"}, anchorAt(2))
+		return err
+	}))
+
+	assert.False(t, result.SafeAnchored)
+	assert.True(t, result.FinalizedAnchored)
+	for n, want := range map[uint64]string{1: "finalized", 2: "finalized", 3: "unsafe", 4: "unsafe"} {
+		assert.Equal(t, want, confidenceOf(t, s, "blocks", n), "height %d", n)
+		assert.Equal(t, want, confidenceOf(t, s, "swap_events", n), "height %d", n)
+	}
+}
+
+// A matching anchor vouches for its own ancestors only: a row below it that the
+// parent hashes do not reach belongs to some other fork.
+func TestPromoteConfidence_StopsWhereParentHashesStopLinking(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+	seedChain(t, s, 1, 5)
+	_, err := s.DB.ExecContext(ctx, "UPDATE blocks SET block_hash = '0xother' WHERE block_number = 3")
+	require.NoError(t, err)
+
+	require.NoError(t, s.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := PromoteConfidence(ctx, tx, anchorAt(5), anchorAt(5))
+		return err
+	}))
+
+	for n, want := range map[uint64]string{3: "unsafe", 4: "finalized", 5: "finalized"} {
+		assert.Equal(t, want, confidenceOf(t, s, "blocks", n), "height %d", n)
+		assert.Equal(t, want, confidenceOf(t, s, "swap_events", n), "height %d", n)
+	}
 }

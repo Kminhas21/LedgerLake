@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 )
 
@@ -17,21 +18,48 @@ type PromotionResult struct {
 	BlocksPromotedToFinalized     int64
 	SwapEventsPromotedToSafe      int64
 	SwapEventsPromotedToFinalized int64
+
+	// SafeAnchored and FinalizedAnchored report whether that tier's Anchor is
+	// the block stored at its height. False means the tier promoted nothing.
+	SafeAnchored      bool
+	FinalizedAnchored bool
 }
+
+// Anchor names one block on the node's chain. A height alone cannot stand for
+// it: after a reorg the store may hold a different block at that height.
+type Anchor struct {
+	Number uint64
+	Hash   string
+}
+
+// ErrAnchorMoved is returned by PromoteConfidence when a reorg removed an
+// anchor while the pass was running. The transaction must be rolled back; the
+// next pass starts from the new history.
+var ErrAnchorMoved = errors.New("store: promotion anchor is no longer stored")
 
 // PromoteConfidence advances confidence tiers on both blocks and
 // swap_events, in the given transaction, so the two tables can never
-// disagree about a height's confidence. safeHeight and finalizedHeight
-// come from the connected node's own "safe" and "finalized"
-// eth_getBlockByNumber tags (see chain.Client.BlockByTag and
-// chain.ConfidencePromoter) — this function trusts whatever it is handed
-// and does no RPC of its own.
+// disagree about a height's confidence. safe and finalized are blocks the
+// connected node has on its chain at or below its own "safe" and "finalized"
+// tags (see chain.ConfidencePromoter) — this function trusts whatever it is
+// handed and does no RPC of its own.
+//
+// # Only blocks proven to be on the node's chain
+//
+// The stored block at an anchor's height must have the anchor's hash;
+// otherwise the store holds a losing fork there and the tier promotes nothing.
+// Below the anchor, promotion reaches only as far as the parent hashes link,
+// because a matching hash proves its ancestors and nothing else. The match is
+// repeated as a predicate on every UPDATE and once more, under a row lock, at
+// the end: each statement sees its own snapshot under READ COMMITTED, so a
+// reorg committing between two of them could otherwise leave the two tables
+// promoted to different heights.
 //
 // # Tier boundary
 //
-// A row at or below finalizedHeight is 'finalized'. A row above that but
-// at or below safeHeight is 'safe'. A row above safeHeight stays 'unsafe'.
-// Both watermarks are inclusive of the boundary height itself: the node
+// A row at or below the finalized anchor is 'finalized'. A row above that but
+// at or below the safe anchor is 'safe'. A row above that stays 'unsafe'.
+// Both anchors are inclusive of the boundary height itself: the node
 // naming block N as its finalized tag is asserting N itself will not
 // reorg, so N is finalized, not merely safe.
 //
@@ -41,7 +69,7 @@ type PromotionResult struct {
 // rows already at or above the tier it would set (`confidence <>
 // 'finalized'` on the finalized UPDATE, `confidence NOT IN ('safe',
 // 'finalized')` on the safe one). That is what makes a pass safe to run
-// with a watermark *lower* than an earlier pass saw — a node briefly
+// with an anchor *lower* than an earlier pass saw — a node briefly
 // reporting a stale tag (an RPC failover landing on a lagging replica, for
 // instance) can only ever no-op against data already promoted past it,
 // never pull it back down.
@@ -73,71 +101,121 @@ type PromotionResult struct {
 // AppendBlock's doc comment in swap_events.go), so every row remaining in
 // blocks is canonical by construction and needs no equivalent filter.
 //
-// # No validation that finalizedHeight <= safeHeight
+// # No validation that finalized is at or below safe
 //
 // A node should never report its finalized tag ahead of its safe tag, but
 // if one briefly did, both UPDATEs above still produce a correct — if
-// momentarily redundant — result: rows up to finalizedHeight go straight
+// momentarily redundant — result: rows up to the finalized anchor go straight
 // to 'finalized' regardless of order, and the safe UPDATE's own guard
 // excludes anything the finalized UPDATE already claimed. There is no
 // height range for which running both in the order below is unsafe, so no
 // separate check is added purely to reject that ordering.
-func PromoteConfidence(ctx context.Context, tx *sql.Tx, safeHeight, finalizedHeight uint64) (PromotionResult, error) {
+func PromoteConfidence(ctx context.Context, tx *sql.Tx, safe, finalized Anchor) (PromotionResult, error) {
 	var r PromotionResult
 
-	res, err := tx.ExecContext(ctx, `
-		UPDATE swap_events
-		SET confidence = 'finalized'
-		WHERE block_number <= $1
-		  AND status = 'canonical'
-		  AND confidence <> 'finalized'
-	`, finalizedHeight)
+	finalizedFrom, ok, err := linkedFrom(ctx, tx, finalized)
 	if err != nil {
-		return r, fmt.Errorf("store: promote confidence: swap_events -> finalized: %w", err)
+		return r, err
 	}
-	if r.SwapEventsPromotedToFinalized, err = res.RowsAffected(); err != nil {
-		return r, fmt.Errorf("store: promote confidence: swap_events -> finalized rows affected: %w", err)
+	r.FinalizedAnchored = ok
+	safeFrom, ok, err := linkedFrom(ctx, tx, safe)
+	if err != nil {
+		return r, err
+	}
+	r.SafeAnchored = ok
+
+	const anchored = ` AND EXISTS (SELECT 1 FROM blocks a WHERE a.block_number = $2 AND a.block_hash = $3)`
+	for _, u := range []struct {
+		name     string
+		anchored bool
+		from     uint64
+		anchor   Anchor
+		promoted *int64
+		query    string
+	}{
+		{"swap_events -> finalized", r.FinalizedAnchored, finalizedFrom, finalized, &r.SwapEventsPromotedToFinalized, `
+			UPDATE swap_events
+			SET confidence = 'finalized'
+			WHERE block_number BETWEEN $1 AND $2
+			  AND status = 'canonical'
+			  AND confidence <> 'finalized'`},
+		{"swap_events -> safe", r.SafeAnchored, safeFrom, safe, &r.SwapEventsPromotedToSafe, `
+			UPDATE swap_events
+			SET confidence = 'safe'
+			WHERE block_number BETWEEN $1 AND $2
+			  AND status = 'canonical'
+			  AND confidence NOT IN ('safe', 'finalized')`},
+		{"blocks -> finalized", r.FinalizedAnchored, finalizedFrom, finalized, &r.BlocksPromotedToFinalized, `
+			UPDATE blocks
+			SET confidence = 'finalized'
+			WHERE block_number BETWEEN $1 AND $2
+			  AND confidence <> 'finalized'`},
+		{"blocks -> safe", r.SafeAnchored, safeFrom, safe, &r.BlocksPromotedToSafe, `
+			UPDATE blocks
+			SET confidence = 'safe'
+			WHERE block_number BETWEEN $1 AND $2
+			  AND confidence NOT IN ('safe', 'finalized')`},
+	} {
+		if !u.anchored {
+			continue
+		}
+		res, err := tx.ExecContext(ctx, u.query+anchored, u.from, u.anchor.Number, u.anchor.Hash)
+		if err != nil {
+			return r, fmt.Errorf("store: promote confidence: %s: %w", u.name, err)
+		}
+		if *u.promoted, err = res.RowsAffected(); err != nil {
+			return r, fmt.Errorf("store: promote confidence: %s rows affected: %w", u.name, err)
+		}
 	}
 
-	res, err = tx.ExecContext(ctx, `
-		UPDATE swap_events
-		SET confidence = 'safe'
-		WHERE block_number <= $1
-		  AND status = 'canonical'
-		  AND confidence NOT IN ('safe', 'finalized')
-	`, safeHeight)
-	if err != nil {
-		return r, fmt.Errorf("store: promote confidence: swap_events -> safe: %w", err)
+	if r.FinalizedAnchored {
+		if err := lockAnchor(ctx, tx, finalized); err != nil {
+			return r, err
+		}
 	}
-	if r.SwapEventsPromotedToSafe, err = res.RowsAffected(); err != nil {
-		return r, fmt.Errorf("store: promote confidence: swap_events -> safe rows affected: %w", err)
+	if r.SafeAnchored {
+		if err := lockAnchor(ctx, tx, safe); err != nil {
+			return r, err
+		}
 	}
-
-	res, err = tx.ExecContext(ctx, `
-		UPDATE blocks
-		SET confidence = 'finalized'
-		WHERE block_number <= $1
-		  AND confidence <> 'finalized'
-	`, finalizedHeight)
-	if err != nil {
-		return r, fmt.Errorf("store: promote confidence: blocks -> finalized: %w", err)
-	}
-	if r.BlocksPromotedToFinalized, err = res.RowsAffected(); err != nil {
-		return r, fmt.Errorf("store: promote confidence: blocks -> finalized rows affected: %w", err)
-	}
-
-	res, err = tx.ExecContext(ctx, `
-		UPDATE blocks
-		SET confidence = 'safe'
-		WHERE block_number <= $1
-		  AND confidence NOT IN ('safe', 'finalized')
-	`, safeHeight)
-	if err != nil {
-		return r, fmt.Errorf("store: promote confidence: blocks -> safe: %w", err)
-	}
-	if r.BlocksPromotedToSafe, err = res.RowsAffected(); err != nil {
-		return r, fmt.Errorf("store: promote confidence: blocks -> safe rows affected: %w", err)
-	}
-
 	return r, nil
+}
+
+// linkedFrom returns the lowest height connected to a by parent hashes, or
+// false when a is not the block stored at its height. It walks no further down
+// than the lowest height still awaiting finalization.
+func linkedFrom(ctx context.Context, tx *sql.Tx, a Anchor) (uint64, bool, error) {
+	var from sql.NullInt64
+	err := tx.QueryRowContext(ctx, `
+		WITH RECURSIVE walk AS (
+			SELECT block_number, parent_hash
+			FROM blocks
+			WHERE block_number = $1 AND block_hash = $2
+		  UNION ALL
+			SELECT b.block_number, b.parent_hash
+			FROM blocks b
+			JOIN walk ON b.block_number = walk.block_number - 1
+			         AND b.block_hash = walk.parent_hash
+			WHERE walk.block_number > (SELECT min(block_number) FROM blocks WHERE confidence <> 'finalized')
+		)
+		SELECT min(block_number) FROM walk
+	`, a.Number, a.Hash).Scan(&from)
+	if err != nil {
+		return 0, false, fmt.Errorf("store: promote confidence: walk down from block %d: %w", a.Number, err)
+	}
+	return uint64(from.Int64), from.Valid, nil
+}
+
+// lockAnchor confirms a is still stored and keeps it so until tx ends.
+func lockAnchor(ctx context.Context, tx *sql.Tx, a Anchor) error {
+	var one int
+	err := tx.QueryRowContext(ctx,
+		"SELECT 1 FROM blocks WHERE block_number = $1 AND block_hash = $2 FOR SHARE", a.Number, a.Hash).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("%w: block %d %s", ErrAnchorMoved, a.Number, a.Hash)
+	}
+	if err != nil {
+		return fmt.Errorf("store: promote confidence: re-check block %d: %w", a.Number, err)
+	}
+	return nil
 }
