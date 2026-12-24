@@ -15,7 +15,8 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// MaxRows is the hard bound on how many rows one Execute call will return.
+// MaxRows is the hard bound on how many rows one Execute call, or one
+// store.TableAsOfBlock call, will return.
 //
 // swap_events grows continuously — the indexer is appending to it while
 // queries run — and this layer is about to sit behind an HTTP endpoint, so
