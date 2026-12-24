@@ -1088,6 +1088,26 @@ func TestIngestor_Run_ShutdownDoesNotWaitForASilentNode(t *testing.T) {
 	}
 }
 
+// A stalled subscription is dropped the same way: the node that went silent is
+// the one Unsubscribe would wait for.
+func TestIngestor_Run_StallDoesNotWaitForASilentNode(t *testing.T) {
+	ws, err := rpc.DialWebsocket(context.Background(), silentWS(t, true), "")
+	require.NoError(t, err)
+	defer ws.Close()
+	client := &subscribeOnly{fakeRPCClient: newFakeRPCClient(), client: &Client{ws: ws}}
+	ing := NewIngestor(client, &fakeSink{}, "0xpool", testLogger())
+	ing.headTimeout = 50 * time.Millisecond
+
+	done := make(chan error, 1)
+	go func() { done <- ing.runOnce(context.Background()) }()
+	select {
+	case err := <-done:
+		assert.ErrorContains(t, err, "no head for")
+	case <-time.After(2 * time.Second):
+		t.Fatal("a stalled subscription was not dropped promptly")
+	}
+}
+
 // subscribeOnly is the fake node with a real websocket subscription.
 type subscribeOnly struct {
 	*fakeRPCClient

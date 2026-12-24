@@ -68,8 +68,8 @@ var dialTimeout = rpcAttemptTimeout
 //     to new blocks/logs as they arrive (a plain HTTP request/response
 //     cycle can't push events to us).
 //   - http, a plain JSON-RPC-over-HTTP client, used for one-off request
-//     calls like "give me block N" or "give me the logs between blocks
-//     X and Y". HTTP is simpler and more widely supported by RPC
+//     calls like "give me block N" or "give me the logs of block
+//     H". HTTP is simpler and more widely supported by RPC
 //     providers for this kind of call, so we use it even though we also
 //     hold a WebSocket connection open.
 type Client struct {

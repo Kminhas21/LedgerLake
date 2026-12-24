@@ -311,14 +311,10 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("ingestor: subscribe: %w", err)
 	}
-	// Unsubscribe waits (up to 10s) for the node to answer. On shutdown that
-	// would hold up the exit for nothing, and closing the client ends the
-	// subscription anyway.
-	defer func() {
-		if ctx.Err() == nil {
-			sub.Unsubscribe()
-		}
-	}()
+	// Not waited for: Unsubscribe blocks (up to 10s) on the node's answer,
+	// which a silent node never sends, and that would hold up both the
+	// resubscribe and a shutdown.
+	defer func() { go sub.Unsubscribe() }()
 
 	idle := time.NewTimer(i.headTimeout)
 	defer idle.Stop()
