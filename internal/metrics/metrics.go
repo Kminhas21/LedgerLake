@@ -398,6 +398,62 @@ func (c *commitLogSizeCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(commitLogSizeDesc, prometheus.GaugeValue, n)
 }
 
+// viewRolloutPctDesc describes the view_rollout_pct gauge.
+var viewRolloutPctDesc = prometheus.NewDesc(
+	"ledgerlake_view_rollout_pct",
+	"Current rollout percentage of one materialized view version. Absent once the version is rolled_back.",
+	[]string{"view_name", "version"}, nil,
+)
+
+// viewRolloutPctCollector reads materialized_views at scrape time, so the
+// series survive a restart and cannot drift from the table.
+type viewRolloutPctCollector struct {
+	db      *sql.DB
+	timeout time.Duration
+}
+
+// RegisterViewRolloutPct registers a view_rollout_pct collector against reg:
+// one series per (view_name, version) that is not rolled_back. 'rolled_back'
+// is terminal and reported by absence, not 0 -- 0 would be a rollout
+// percentage, not "pulled".
+func RegisterViewRolloutPct(reg prometheus.Registerer, db *sql.DB) error {
+	return reg.Register(&viewRolloutPctCollector{db: db, timeout: commitLogQueryTimeout})
+}
+
+func (c *viewRolloutPctCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- viewRolloutPctDesc
+}
+
+// Collect reports a query failure as an invalid metric, for the same reason
+// commitLogSizeCollector does.
+func (c *viewRolloutPctCollector) Collect(ch chan<- prometheus.Metric) {
+	ctx, cancel := context.WithTimeout(context.Background(), c.timeout)
+	defer cancel()
+
+	fail := func(err error) {
+		ch <- prometheus.NewInvalidMetric(viewRolloutPctDesc, fmt.Errorf("metrics: view_rollout_pct: %w", err))
+	}
+	rows, err := c.db.QueryContext(ctx,
+		`SELECT view_name, version, rollout_pct FROM materialized_views WHERE status <> 'rolled_back'`)
+	if err != nil {
+		fail(err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, version string
+		var pct float64
+		if err := rows.Scan(&name, &version, &pct); err != nil {
+			fail(err)
+			return
+		}
+		ch <- prometheus.MustNewConstMetric(viewRolloutPctDesc, prometheus.GaugeValue, pct, name, version)
+	}
+	if err := rows.Err(); err != nil {
+		fail(err)
+	}
+}
+
 // shutdownTimeout bounds how long Serve waits for its listener to close
 // once its context is cancelled, matching internal/api/server.go's Serve
 // -- see that method's doc comment for why the bound exists and why it is
