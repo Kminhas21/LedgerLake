@@ -3,6 +3,8 @@ package metrics
 import (
 	"context"
 	"database/sql"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -356,4 +358,27 @@ func TestNewRegistry_IsIsolatedPerCall(t *testing.T) {
 	c := prometheus.NewCounter(prometheus.CounterOpts{Name: "isolation_probe_total"})
 	a.MustRegister(c)
 	b.MustRegister(prometheus.NewCounter(prometheus.CounterOpts{Name: "isolation_probe_total"}))
+}
+
+// TestServe_DropsAClientThatNeverFinishesItsHeaders is the metrics listener's
+// half of the slow-client bound internal/api's server has.
+func TestServe_DropsAClientThatNeverFinishesItsHeaders(t *testing.T) {
+	const addr = "127.0.0.1:19194"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = Serve(ctx, addr, prometheus.NewRegistry()) }()
+
+	var conn net.Conn
+	require.Eventually(t, func() bool {
+		c, err := net.Dial("tcp", addr)
+		conn = c
+		return err == nil
+	}, 2*time.Second, 20*time.Millisecond)
+	defer conn.Close()
+
+	_, err := io.WriteString(conn, "GET /metrics HTTP/1.1\r\n")
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(8*time.Second)))
+	_, err = io.ReadAll(conn)
+	assert.NoError(t, err, "the server must close the connection, not wait for the rest")
 }
