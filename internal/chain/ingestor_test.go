@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ethereum/go-ethereum/ethclient"
+	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -31,6 +33,7 @@ type fakeRPCClient struct {
 	chainIDErr error
 
 	subscribeErr error
+	subscribes   atomic.Int32
 	blocksCh     chan *Block
 	subErrCh     chan error
 
@@ -55,6 +58,7 @@ func (f *fakeRPCClient) ChainID(ctx context.Context) (uint64, error) {
 }
 
 func (f *fakeRPCClient) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, error) {
+	f.subscribes.Add(1)
 	if f.subscribeErr != nil {
 		return nil, f.subscribeErr
 	}
@@ -1007,4 +1011,90 @@ func TestIngestor_RejectsForeignAndRemovedLogs(t *testing.T) {
 			assert.Equal(t, uint64(11), blocks[0].Number)
 		})
 	}
+}
+
+// runIngestor runs ing until the test ends.
+func runIngestor(t *testing.T, ing *Ingestor) {
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); _ = ing.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+}
+
+func TestIngestor_Run_ResubscribesWhenHeadsStop(t *testing.T) {
+	client := newFakeRPCClient()
+	ing := NewIngestor(client, &fakeSink{}, "0xpool", testLogger())
+	ing.headTimeout, ing.reconnectDelay = 50*time.Millisecond, time.Millisecond
+	runIngestor(t, ing)
+
+	assert.Eventually(t, func() bool { return client.subscribes.Load() >= 2 }, 2*time.Second, 10*time.Millisecond)
+}
+
+type slowSink struct {
+	fakeSink
+	delay time.Duration
+}
+
+func (s *slowSink) OnBlock(ctx context.Context, b *Block, logs []Log) error {
+	time.Sleep(s.delay)
+	return s.fakeSink.OnBlock(ctx, b, logs)
+}
+
+// The timeout measures silence from the node, not our own processing time.
+func TestIngestor_Run_ProcessingTimeIsNotIdleTime(t *testing.T) {
+	client := newFakeRPCClient()
+	sink := &slowSink{delay: 500 * time.Millisecond}
+	ing := NewIngestor(client, sink, "0xpool", testLogger())
+	ing.headTimeout, ing.reconnectDelay = 300*time.Millisecond, time.Millisecond
+	client.blocksCh <- &Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9"}
+	runIngestor(t, ing)
+
+	require.Eventually(t, func() bool { b, _, _ := sink.snapshot(); return len(b) == 1 }, 2*time.Second, 5*time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, int32(1), client.subscribes.Load())
+}
+
+func TestIngestor_Run_RecordsWhenTheLastHeadArrived(t *testing.T) {
+	client := newFakeRPCClient()
+	ing := NewIngestor(client, &fakeSink{}, "0xpool", testLogger())
+	m := metrics.NewIndexerMetrics(prometheus.NewRegistry())
+	ing.SetMetrics(m)
+	before := float64(time.Now().Unix())
+	client.blocksCh <- &Block{Number: 10, Hash: "0xb10", ParentHash: "0xb9"}
+	runIngestor(t, ing)
+
+	assert.Eventually(t, func() bool { return testutil.ToFloat64(m.LastHeadTimestamp) >= before }, 2*time.Second, 5*time.Millisecond)
+}
+
+// A silent node also ignores eth_unsubscribe, which go-ethereum waits 10s for.
+func TestIngestor_Run_ShutdownDoesNotWaitForASilentNode(t *testing.T) {
+	ws, err := rpc.DialWebsocket(context.Background(), silentWS(t, true), "")
+	require.NoError(t, err)
+	defer ws.Close()
+	client := &subscribeOnly{fakeRPCClient: newFakeRPCClient(), client: &Client{ws: ws}}
+	ing := NewIngestor(client, &fakeSink{}, "0xpool", testLogger())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- ing.Run(ctx) }()
+	require.Eventually(t, func() bool { return client.subscribes.Load() == 1 }, 2*time.Second, 5*time.Millisecond)
+	time.Sleep(100 * time.Millisecond) // let the subscribe reply land
+	cancel()
+
+	select {
+	case err := <-done:
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not return promptly")
+	}
+}
+
+// subscribeOnly is the fake node with a real websocket subscription.
+type subscribeOnly struct {
+	*fakeRPCClient
+	client *Client
+}
+
+func (s *subscribeOnly) SubscribeNewHeads(ctx context.Context) (*HeadSubscription, error) {
+	defer s.subscribes.Add(1)
+	return s.client.SubscribeNewHeads(ctx)
 }

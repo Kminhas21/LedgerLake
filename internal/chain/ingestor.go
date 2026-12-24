@@ -15,6 +15,10 @@ import (
 // CPU in a tight resubscribe loop.
 const defaultReconnectDelay = 5 * time.Second
 
+// defaultHeadTimeout is how long a subscription may go without a head before
+// it counts as stalled. Base mines one every two seconds.
+const defaultHeadTimeout = 60 * time.Second
+
 // ReorgEvent describes a detected chain reorganization: the tip we thought
 // was canonical got replaced by a different block.
 //
@@ -90,6 +94,9 @@ type Ingestor struct {
 	logger   *slog.Logger
 
 	reconnectDelay time.Duration
+	// headTimeout is how long a subscription may deliver nothing before it
+	// is dropped. Zero is not valid; NewIngestor sets it.
+	headTimeout time.Duration
 
 	// lastBlock is the height of the most recently dispatched block, used
 	// to detect gaps that need backfilling (see processBlock). It is
@@ -134,6 +141,7 @@ func NewIngestor(client RPCClient, sink EventSink, poolAddr string, logger *slog
 		poolAddr:       poolAddr,
 		logger:         logger,
 		reconnectDelay: defaultReconnectDelay,
+		headTimeout:    defaultHeadTimeout,
 	}
 }
 
@@ -295,19 +303,32 @@ func (i *Ingestor) Run(ctx context.Context) error {
 	}
 }
 
-// runOnce holds a single newHeads subscription open until it fails or ctx
-// is cancelled, dispatching every header it receives.
+// runOnce holds a single newHeads subscription open until it fails, goes
+// headTimeout without a head, or ctx is cancelled, dispatching every header it
+// receives.
 func (i *Ingestor) runOnce(ctx context.Context) error {
 	sub, err := i.client.SubscribeNewHeads(ctx)
 	if err != nil {
 		return fmt.Errorf("ingestor: subscribe: %w", err)
 	}
-	defer sub.Unsubscribe()
+	// Unsubscribe waits (up to 10s) for the node to answer. On shutdown that
+	// would hold up the exit for nothing, and closing the client ends the
+	// subscription anyway.
+	defer func() {
+		if ctx.Err() == nil {
+			sub.Unsubscribe()
+		}
+	}()
+
+	idle := time.NewTimer(i.headTimeout)
+	defer idle.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-idle.C:
+			return fmt.Errorf("ingestor: no head for %s", i.headTimeout)
 		case err, ok := <-sub.Err():
 			if !ok || err == nil {
 				return fmt.Errorf("ingestor: subscription closed")
@@ -316,6 +337,9 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 		case b, ok := <-sub.Blocks:
 			if !ok {
 				return fmt.Errorf("ingestor: subscription closed")
+			}
+			if i.metrics != nil {
+				i.metrics.LastHeadTimestamp.SetToCurrentTime()
 			}
 			if err := i.processBlock(ctx, b); err != nil {
 				if errors.Is(err, ErrPipelineHalted) {
@@ -326,6 +350,8 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 				// height is still pending.
 				i.logger.Error("ingestor: process block", "err", err, "block", b.Number)
 			}
+			// Restarted only now, so time spent processing is not idle time.
+			idle.Reset(i.headTimeout)
 		}
 	}
 }
