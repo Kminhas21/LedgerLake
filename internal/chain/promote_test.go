@@ -329,6 +329,20 @@ func TestConfidencePromoter_SkippedTierIsAWarningOnlyAfterTheFirstAnchor(t *test
 	assert.Equal(t, []slog.Level{slog.LevelWarn}, *levels)
 }
 
+// On a fresh database the safe tier anchors long before the finalized one, which
+// is still below the stored history and so still expected to be skipped.
+func TestConfidencePromoter_SafeAnchoringDoesNotMakeASkippedFinalizedTierAWarning(t *testing.T) {
+	_, _, s := newTestPipeline(t, 64)
+	seedCanonicalChain(t, s, 5, 8)
+	ctx := context.Background()
+	logger, levels := levelsOf("confidence promotion skipped: the store does not hold the node's block")
+	p := NewConfidencePromoter(s, newFakeTagFetcher().set(SafeTag, 6).set(FinalizedTag, 3), logger)
+
+	require.NoError(t, p.RunPromotion(ctx))
+	require.NoError(t, p.RunPromotion(ctx))
+	assert.Equal(t, []slog.Level{slog.LevelInfo, slog.LevelInfo}, *levels)
+}
+
 // -----------------------------------------------------------------------
 // ConfidencePromoter.Run
 // -----------------------------------------------------------------------
