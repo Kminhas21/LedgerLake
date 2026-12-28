@@ -25,8 +25,8 @@ It follows one Uniswap V3 pool (WETH/USDC by default) on
 
 **It is not** a hosted service, a trading tool or a multi-chain indexer. The API
 has no login and, like the indexer's metrics on port 9100, listens on every
-network interface by default. On a shared network, block ports 8080 and 9100 with
-a firewall.
+network interface by default. On a shared network, use a
+firewall to block both from other machines.
 [Limitations](#limitations) lists what is unfinished or unproven.
 
 ## Contents
@@ -271,8 +271,6 @@ than returning a different block's logs or none. It is also one block per
 | No swaps after several minutes | Check that `Seconds since the last chain head` is low. If it is, the pool is quiet. |
 | Lag is large and falls slowly | The indexer is catching up one block at a time. If you do not need the gap, [start with an empty database](#start-with-an-empty-database). |
 | Indexer exits with `no verified common ancestor` | A reorg went deeper than `REORG_LOOKBACK`. Raise it in `.env`, run `set -a; source .env; set +a` again, then start the indexer. |
-
----
 
 ### Start with an empty database
 
