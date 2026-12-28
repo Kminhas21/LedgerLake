@@ -1,17 +1,325 @@
 # LedgerLake
 
-An append-only, versioned commit log over Postgres with time travel, built
-for the case where **the upstream retroactively rewrites data it already
-delivered**. Go, `database/sql` + pgx, no ORM.
+[![CI](https://github.com/Kminhas21/LedgerLake/actions/workflows/ci.yml/badge.svg)](https://github.com/Kminhas21/LedgerLake/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-The upstream here is Base L2 and the workload is Uniswap V3 `Swap` events.
-The chain is not the point — it was chosen because it is one of the few
-real, free, continuously-running sources that genuinely rewrites its own
-history, so the correction path can be exercised instead of imagined.
+LedgerLake records live trades from a blockchain into Postgres, and keeps the
+record correct when the blockchain changes its mind.
 
-Every subsystem below is implemented and tested against a live Postgres, and
-`cmd/indexer` has run against live Base mainnet. [Limitations](#limitations)
-is specific about what those runs do and do not prove.
+Blockchains sometimes replace their newest blocks with different ones. Trades
+you already stored then never happened. Most tools delete and rebuild.
+LedgerLake marks the old rows as withdrawn, stores the replacements, and logs
+the correction, so you can always see what changed and when.
+
+It follows one Uniswap V3 pool (WETH/USDC by default) on
+[Base](https://base.org). It is written in Go with `database/sql` and pgx, no ORM.
+
+![The LedgerLake Grafana dashboard following live Base blocks](docs/images/dashboard.png)
+
+**Use it to**
+
+- collect a pool's swaps in Postgres and query them over HTTP or SQL
+- study a working example of handling data that is corrected after delivery
+- see reorg handling, crash recovery and canary rollouts tested against a real
+  database
+
+**It is not** a hosted service, a trading tool or a multi-chain indexer. The API
+has no login and, like the indexer's metrics on port 9100, listens on every
+network interface by default. On a shared network, use a
+firewall to block both from other machines.
+[Limitations](#limitations) lists what is unfinished or unproven.
+
+## Contents
+
+- **Use it:** [Words to know](#words-to-know) · [Quick start](#quick-start) ·
+  [Try it](#try-it) · [Dashboard](#dashboard) · [Run the tests](#run-the-tests) ·
+  [Configuration](#configuration) · [Troubleshooting](#troubleshooting) ·
+  [Upgrading](#upgrading-an-existing-database) · [Project layout](#project-layout)
+- **Understand it:** [The idea](#the-idea-a-reorg-is-a-retroactive-upstream-correction) ·
+  [Architecture](#architecture) · [Commit log](#the-commit-log) ·
+  [Time travel](#time-travel--and-precisely-what-it-is-not) ·
+  [Reorg handling](#reorg-handling) · [Concurrency](#concurrency-control) ·
+  [Setup and migrations](#how-setup-and-migrations-work)
+- **Look it up:** [HTTP API](#http-api) ·
+  [Metrics](#metrics-two-processes-two-registries) ·
+  [Limitations](#limitations) · [Where to look](#where-to-look) · [License](#license)
+
+---
+
+## Words to know
+
+| Word | Meaning here |
+|---|---|
+| **Block** | A numbered batch of transactions. Base adds about five a second. |
+| **Swap** | One trade in the pool. Each becomes a row in `swap_events`. |
+| **Pool** | A contract holding two tokens that people trade against each other. |
+| **Reorg** | The chain replaces its newest blocks with different ones. |
+| **Canonical / orphaned** | A row on the current chain / a row a reorg withdrew. Orphaned rows are kept. |
+| **Unsafe → safe → finalized** | How sure the chain is about a block. Finalized blocks no longer change. |
+| **Commit log** | A numbered history of every change to the swap table. |
+| **View** | A price, volume or candle summary worked out from swaps. Not filled in yet, see [Limitations](#limitations) 6. |
+| **RPC endpoint** | The URL of a Base node, usually from a provider such as Alchemy. |
+
+There are two programs. The **indexer** follows the chain and writes to
+Postgres. The **API** reads from Postgres and answers HTTP requests. You can
+run the API without the indexer, but it will have no new data.
+
+---
+
+## Quick start
+
+### 1. Install what you need
+
+- [Go](https://go.dev/dl/) 1.26.12 or newer
+- [Docker](https://docs.docker.com/get-docker/) with Compose, running
+- A Base **mainnet** RPC key. Alchemy, Infura and QuickNode all offer one; you
+  need its `wss://` and `https://` URLs.
+
+On Windows, run every command below in **Git Bash** or WSL, not PowerShell.
+Ports 3000, 5432, 8080, 9090 and 9100 must be free.
+
+### 2. Get the code and add your key
+
+```bash
+git clone https://github.com/Kminhas21/LedgerLake.git
+cd LedgerLake
+cp .env.example .env
+```
+
+Open `.env` and replace `YOUR_KEY` in `BASE_WS_URL` and `BASE_HTTP_URL`. Git
+ignores this file. Do not commit or share it.
+
+### 3. Start the database and dashboard
+
+```bash
+./scripts/run_local.sh
+```
+
+This starts Postgres, creates the tables, then starts Prometheus and Grafana.
+It is safe to run again.
+
+### 4. Start the indexer
+
+```bash
+set -a; source .env; set +a
+go run ./cmd/indexer
+```
+
+The first run downloads and builds dependencies, so it can be silent for a few
+minutes. Then it prints `starting indexer` and keeps running. For the first 15 to 20 minutes
+it also prints `confidence promotion skipped`; that is normal, because the
+chain has not yet confirmed the first block you stored.
+
+### 5. Start the API
+
+Open a second terminal in the same `LedgerLake` folder:
+
+```bash
+set -a; source .env; set +a
+go run ./cmd/api
+```
+
+### 6. Check it
+
+```console
+$ curl -s localhost:8080/health
+{"status":"ok"}
+
+$ curl -s localhost:8080/tables/swap_events
+{"table":"swap_events","row_count":4,"latest_commit":{"version_id":4,"operation":"append","created_at":"2026-12-27T22:50:51.901096-05:00"}}
+```
+
+`row_count` grows as trades happen, usually within a minute.
+
+**To stop:** press Ctrl+C in both terminals, then run `docker compose stop`.
+Your data stays. Do not use `docker compose down -v`, which deletes it.
+
+**To start again:** repeat steps 3 to 5. The indexer continues from its last
+block, one block at a time, so catching up after days or weeks offline takes a
+long time. See [Start with an empty database](#start-with-an-empty-database) if
+you do not need the gap.
+
+---
+
+## Try it
+
+**Latest trades:**
+
+```bash
+curl -s localhost:8080/events
+```
+
+The next two examples use block numbers from our own run. Replace them with a
+`block_number` from your `/events` output, or you will get an empty list or an
+error saying the result is over the row cap.
+
+**Ask with SQL:**
+
+```console
+$ curl -s -XPOST localhost:8080/query \
+    -d '{"sql":"SELECT block_number, amount0, amount1, confidence FROM swap_events WHERE block_number > 76197330"}'
+[{"amount0":"-12473478826388253","amount1":"19510522","block_number":76197333,"confidence":"unsafe"}, ...]
+```
+
+Amounts are raw token units from the pool's side: positive went into the pool,
+negative came out. In the default pool, `amount0` is WETH (divide by 10^18) and
+`amount1` is USDC (divide by 10^6). The row above is 0.0125 WETH bought for
+19.51 USDC.
+
+**Stop at an earlier block:** add `AS OF`, or call `/events/{block}`.
+
+```bash
+curl -s -XPOST localhost:8080/query \
+  -d '{"sql":"SELECT block_number, amount1 FROM swap_events AS OF 76197333"}'
+```
+
+**See corrections:** `curl -s localhost:8080/reorgs`. An empty list is normal;
+reorgs are rare.
+
+[HTTP API](#http-api) has every route and the SQL that is allowed.
+
+---
+
+## Dashboard
+
+Open <http://localhost:3000> and sign in with `admin` / `admin`. The **LedgerLake
+Overview** dashboard is already there. Set the time range to the last 5 minutes
+when you have just started, or the graphs look empty.
+
+| Panel | Healthy |
+|---|---|
+| Ingestor stall signal | 0, green |
+| Seconds since the last chain head | a few seconds, green |
+| Ingestion lag | 0, or falling while catching up |
+| Reorgs detected, Rows orphaned | flat at 0 most of the time |
+| Confidence watermarks | both lines step upward |
+| Commit log size | climbs as trades arrive |
+| View rollout percentage | empty until you register a view |
+
+Red with `indexer not being scraped` means the indexer is not running.
+
+---
+
+## Run the tests
+
+Tests empty their tables, so they use a separate database and refuse any
+database whose name does not end in `_test`. Create it once:
+
+```bash
+docker exec ledgerlake-postgres createdb -U ledger ledger_test
+export TEST_DATABASE_URL="postgres://ledger:ledger@localhost:5432/ledger_test?sslmode=disable"
+DATABASE_URL="$TEST_DATABASE_URL" ./scripts/migrate.sh
+```
+
+Then:
+
+```bash
+go test -p 1 ./...
+```
+
+It takes a minute or two. Without `TEST_DATABASE_URL` the database tests are
+skipped, so a pass proves much less. Run the `migrate.sh` line again after
+adding a migration. CI runs the same tests on every push, plus the race detector
+and a vulnerability scan.
+
+One test connects to live Base, and runs only if `TEST_BASE_WS_URL` and
+`TEST_BASE_HTTP_URL` are set.
+
+---
+
+## Configuration
+
+All configuration is environment variables. `.env.example` lists every one; you
+edit your own copy, `.env`. (`docker-compose.yml`, `prometheus.yml`, `grafana/`
+and `deploy/k3s/` configure the infrastructure around the binaries, not the
+binaries themselves.)
+
+| Variable | Binary | Required | Default |
+|---|---|---|---|
+| `DATABASE_URL` | both | yes | — |
+| `BASE_WS_URL` / `BASE_HTTP_URL` | indexer | yes | — |
+| `POOL_ADDRESS` | indexer | no | WETH/USDC 0.05% (`0xd0b5…f224`) |
+| `REORG_LOOKBACK` | indexer | no | `640` blocks (~2 minutes at ~5 blocks/s) |
+| `METRICS_ADDR` | indexer | no | `:9100` |
+| `PROMOTION_INTERVAL` | indexer | no | `1m` |
+| `HTTP_ADDR` | api | no | `:8080` |
+
+Two RPC URLs because HTTP cannot push: `newHeads` needs the WebSocket, while
+HTTP answers point queries. There is no `CHAIN_ID` variable — the indexer
+verifies it is talking to 8453 against the live connection at startup, and a
+check against the node itself cannot be fooled by a stale config value.
+
+**`Client.Logs` asks for one block, by hash.** A backend that is lagging or on
+another fork answers "unknown block", which is retried on the next head, rather
+than returning a different block's logs or none. It is also one block per
+`eth_getLogs`, inside Alchemy's free-tier cap of 10 (`-32600`).
+
+---
+
+## Troubleshooting
+
+| You see | Do this |
+|---|---|
+| `DATABASE_URL is required` or `BASE_WS_URL is required` | Run `set -a; source .env; set +a` in that terminal first. |
+| `bad handshake (HTTP status 401 Unauthorized)` | The RPC key in `.env` is wrong or still says `YOUR_KEY`. |
+| `failed to connect to` your database | Run `./scripts/run_local.sh`. If it still fails, check that no other Postgres is using port 5432. |
+| `database schema is missing a required migration` | Run `./scripts/migrate.sh`. |
+| `no running container named 'ledgerlake-postgres'` | Run `./scripts/run_local.sh`. |
+| `refusing database ... its name must end in _test` | Point `TEST_DATABASE_URL` at `ledger_test`. See [Run the tests](#run-the-tests). |
+| Port 5432 is already in use | Stop the other Postgres. Changing the port only in `docker-compose.yml` breaks `migrate.sh`, which connects from inside the container. |
+| Prometheus or Grafana did not start | Everything else still works. Retry with `docker compose up -d prometheus grafana`. |
+| No swaps after several minutes | Check that `Seconds since the last chain head` is low. If it is, the pool is quiet. |
+| Lag is large and falls slowly | The indexer is catching up one block at a time. If you do not need the gap, [start with an empty database](#start-with-an-empty-database). |
+| Indexer exits with `no verified common ancestor` | A reorg went deeper than `REORG_LOOKBACK`. Raise it in `.env`, run `set -a; source .env; set +a` again, then start the indexer. |
+
+### Start with an empty database
+
+This keeps the old data and starts collecting from the newest block. Stop both
+programs, then:
+
+```bash
+docker exec ledgerlake-postgres createdb -U ledger ledger_new
+```
+
+In `.env`, change the database name at the end of `DATABASE_URL` from `/ledger?` to
+`/ledger_new?`. Then, in each terminal, run `set -a; source .env; set +a`. Run
+`./scripts/migrate.sh` once, and start both programs again.
+
+---
+
+## Upgrading an existing database
+
+Back up first: a Postgres container's data may be on an anonymous volume. Then
+stop the indexer and apply `migrations/005_unfinalized_indexes.up.sql`
+(`scripts/migrate.sh` does). The upgrade does not repair old data: a database
+where a losing block was already finalized still halts and needs manual repair,
+and rows stranded below a finalized block are only warned about. A container
+created before the ports moved to loopback keeps publishing on `0.0.0.0` until
+it is recreated.
+
+---
+
+## Project layout
+
+```
+cmd/indexer/        follows the chain and writes to Postgres
+cmd/api/            serves the HTTP API
+internal/chain/     RPC client, ingestion, reorg detection, recovery, promotion
+internal/store/     database writes, resume point, time travel
+internal/query/     the small SQL parser behind POST /query
+internal/api/       HTTP handlers
+internal/views/     price, volume and candle calculations
+internal/control/   view rollout rules
+internal/metrics/   Prometheus metrics
+internal/testdb/    keeps tests away from real databases
+migrations/         database schema, applied in order
+scripts/            local setup and migrations
+grafana/            dashboard and its setup
+deploy/k3s/         Kubernetes manifests, never applied to a cluster
+```
+
+**Contributing:** open an issue first for anything large. Add a test with each
+change, and run `gofmt -l .`, `go vet ./...` and the tests before a pull request.
 
 ---
 
@@ -43,6 +351,10 @@ it:
 
 Rows orphaned and later restored are the case that breaks naive designs, and
 it is the case that gets the most test coverage here.
+
+The chain is not the point. It was chosen because it is one of the few real,
+free, continuously running sources that genuinely rewrites its own history, so
+the correction path can be exercised instead of imagined.
 
 ---
 
@@ -255,6 +567,37 @@ concurrency control. Accepted, not missed: there is exactly one writer.
 
 ---
 
+## How setup and migrations work
+
+`run_local.sh` starts Postgres, polls `pg_isready` rather than sleeping a
+guessed number of seconds, runs `scripts/migrate.sh`, and only *then* attempts
+Prometheus and Grafana — whose failure is caught and reported rather than
+fatal. That order is deliberate: the monitoring stack is the one step that
+depends on pulling images from Docker Hub, and when it ran first a failed pull
+aborted the script before the database was migrated. Both binaries run on the
+host out of `go run`; the `Dockerfile` exists purely so `deploy/k3s/` can
+reference an image that builds. Test packages share
+one database behind an advisory lock, so `-p 1` keeps the run readable.
+
+**Migrations** are discovered by glob and applied in sorted order, each
+wrapped in `BEGIN`/`COMMIT`, guarded with `IF NOT EXISTS`, and followed by a
+**postcondition check that fails loudly if the guard silently skipped work
+that still needed doing** — `IF NOT EXISTS` reporting success over a table
+with the wrong shape is exactly how a migrated-looking database turns out not
+to be one. `-v ON_ERROR_STOP=1` is not optional: without it `psql` exits 0
+even when a migration failed and rolled back. Both binaries then verify the
+schema at startup and refuse to run against a database missing a migration it
+needs (`001`–`004`), naming the file to apply — because the failure that
+replaces is worse. A database missing `003` indexes happily until the first
+reorg that re-adopts an orphaned block, then halts with "reorg could not be
+persisted and cannot be replayed", pointing at the chain rather than at the
+migration nobody ran. `005` is not checked: it only adds partial indexes over
+not-yet-finalized rows, so that promotion does not rescan finalized history.
+
+Each binary caps its database pool at 10 connections.
+
+---
+
 ## HTTP API
 
 `cmd/api`, default `:8080`. No auth — local-first project; a real deployment
@@ -380,98 +723,6 @@ the honest answer is both, against live Base data, for minutes rather than days.
 
 ---
 
-## Running it locally
-
-Go 1.26.12+, Docker, and a Base mainnet RPC key.
-
-```bash
-cp .env.example .env      # then fill in BASE_WS_URL / BASE_HTTP_URL
-./scripts/run_local.sh
-
-set -a; source .env; set +a
-go run ./cmd/api        # :8080
-go run ./cmd/indexer    # :9100 metrics; needs the RPC URLs
-
-# tests get their own database; create and migrate it once
-docker exec ledgerlake-postgres createdb -U ledger ledger_test
-export TEST_DATABASE_URL="postgres://ledger:ledger@localhost:5432/ledger_test?sslmode=disable"
-DATABASE_URL="$TEST_DATABASE_URL" ./scripts/migrate.sh
-go test -p 1 ./...
-```
-
-Live-database tests truncate tables, so they refuse to run against a database
-whose name does not end in `_test`. Re-run the `migrate.sh` line after adding a
-migration.
-
-`run_local.sh` starts Postgres, polls `pg_isready` rather than sleeping a
-guessed number of seconds, runs `scripts/migrate.sh`, and only *then* attempts
-Prometheus and Grafana — whose failure is caught and reported rather than
-fatal. That order is deliberate: the monitoring stack is the one step that
-depends on pulling images from Docker Hub, and when it ran first a failed pull
-aborted the script before the database was migrated. Both binaries run on the
-host out of `go run`; the `Dockerfile` exists purely so `deploy/k3s/` can
-reference an image that builds. Tests skip cleanly without
-`TEST_DATABASE_URL`, and packages share one database behind an advisory lock,
-so `-p 1` keeps the run readable.
-
-**Migrations** are discovered by glob and applied in sorted order, each
-wrapped in `BEGIN`/`COMMIT`, guarded with `IF NOT EXISTS`, and followed by a
-**postcondition check that fails loudly if the guard silently skipped work
-that still needed doing** — `IF NOT EXISTS` reporting success over a table
-with the wrong shape is exactly how a migrated-looking database turns out not
-to be one. `-v ON_ERROR_STOP=1` is not optional: without it `psql` exits 0
-even when a migration failed and rolled back. Both binaries then verify the
-schema at startup and refuse to run against a database missing a migration it
-needs (`001`–`004`), naming the file to apply — because the failure that
-replaces is worse. A database missing `003` indexes happily until the first
-reorg that re-adopts an orphaned block, then halts with "reorg could not be
-persisted and cannot be replayed", pointing at the chain rather than at the
-migration nobody ran. `005` is not checked: it only adds partial indexes over
-not-yet-finalized rows, so that promotion does not rescan finalized history.
-
-Each binary caps its database pool at 10 connections.
-
-### Upgrading an existing database
-
-Back up first: a Postgres container's data may be on an anonymous volume. Then
-stop the indexer and apply `migrations/005_unfinalized_indexes.up.sql`
-(`scripts/migrate.sh` does). The upgrade does not repair old data: a database
-where a losing block was already finalized still halts and needs manual repair,
-and rows stranded below a finalized block are only warned about. A container
-created before the ports moved to loopback keeps publishing on `0.0.0.0` until
-it is recreated.
-
----
-
-## Configuration
-
-All configuration is environment variables; the only *application* config
-file is `.env.example`. (`docker-compose.yml`, `prometheus.yml`, `grafana/`
-and `deploy/k3s/` configure the infrastructure around the binaries, not the
-binaries themselves.)
-
-| Variable | Binary | Required | Default |
-|---|---|---|---|
-| `DATABASE_URL` | both | yes | — |
-| `BASE_WS_URL` / `BASE_HTTP_URL` | indexer | yes | — |
-| `POOL_ADDRESS` | indexer | no | WETH/USDC 0.05% (`0xd0b5…f224`) |
-| `REORG_LOOKBACK` | indexer | no | `640` blocks (~2 minutes at ~5 blocks/s) |
-| `METRICS_ADDR` | indexer | no | `:9100` |
-| `PROMOTION_INTERVAL` | indexer | no | `1m` |
-| `HTTP_ADDR` | api | no | `:8080` |
-
-Two RPC URLs because HTTP cannot push: `newHeads` needs the WebSocket, while
-HTTP answers point queries. There is no `CHAIN_ID` variable — the indexer
-verifies it is talking to 8453 against the live connection at startup, and a
-check against the node itself cannot be fooled by a stale config value.
-
-**`Client.Logs` asks for one block, by hash.** A backend that is lagging or on
-another fork answers "unknown block", which is retried on the next head, rather
-than returning a different block's logs or none. It is also one block per
-`eth_getLogs`, inside Alchemy's free-tier cap of 10 (`-32600`).
-
----
-
 ## Limitations
 
 Stated plainly, because the claims above are only worth anything if this
@@ -538,9 +789,9 @@ section is honest.
    job writes them, so `GET
    /views/{name}/output` returns `[]` in practice — the rollout control plane
    is fully reachable (register, promote, roll back) but what it rolls out has
-   no output behind it. On the dashboard side, the provisioned Grafana
-   has been run once (13.2, December 2026) against a live indexer and API:
-   both scrape targets were up and all eight data panels rendered. No panel has
+   no output behind it ([#21](https://github.com/Kminhas21/LedgerLake/issues/21)). On the dashboard side, the provisioned Grafana
+   was run in December 2026 (13.2) against a live indexer and API: both
+   scrape targets were up and all eight data panels rendered. No panel has
    ever drawn a real reorg, because none has been observed (see 3).
 7. **k3s manifests exist but have never been applied to a cluster.**
    `deploy/k3s/` has a Namespace, a migrations Job, and Deployments/Service
@@ -552,6 +803,13 @@ section is honest.
 8. **Single pool, single chain, no auth, no pagination beyond the row cap.**
    Deliberate scope choices for a project meant to demonstrate the ledger
    semantics rather than operate a service.
+9. **Catching up after long downtime is slow.** Missed blocks are fetched one at
+   a time, and Base adds about 430,000 a day. There is no bulk catch-up and no
+   way to skip a gap in an existing database
+   ([#22](https://github.com/Kminhas21/LedgerLake/issues/22)).
+10. **One failed request restarts a deep ancestor walk.** A node that keeps
+    throttling could delay resolving a very deep reorg
+    ([#27](https://github.com/Kminhas21/LedgerLake/issues/27)).
 
 ---
 
