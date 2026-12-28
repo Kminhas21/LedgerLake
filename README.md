@@ -563,3 +563,11 @@ the current shape.
 | `internal/query/executor.go` | Why identifiers cannot be bind parameters, and what that forces |
 | `internal/api/reorgs_handler.go` | Why a `rollback` count is not a reorg count |
 | `migrations/` | Schema, with postcondition checks on every migration |
+
+---
+
+## License
+
+[MIT](LICENSE). The binaries also contain third-party modules under their own
+licenses, notably go-ethereum (LGPL-3.0), whose terms apply if you distribute
+a built binary or image.
