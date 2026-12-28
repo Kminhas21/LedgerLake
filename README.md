@@ -12,7 +12,7 @@ LedgerLake marks the old rows as withdrawn, stores the replacements, and logs
 the correction, so you can always see what changed and when.
 
 It follows one Uniswap V3 pool (WETH/USDC by default) on
-[Base](https://base.org), and is written in Go.
+[Base](https://base.org). It is written in Go with `database/sql` and pgx, no ORM.
 
 ![The LedgerLake Grafana dashboard following live Base blocks](docs/images/dashboard.png)
 
@@ -24,7 +24,9 @@ It follows one Uniswap V3 pool (WETH/USDC by default) on
   database
 
 **It is not** a hosted service, a trading tool or a multi-chain indexer. The API
-has no login, so keep it on your own machine or behind something that does.
+has no login and, like the indexer's metrics on port 9100, listens on every
+network interface by default. On a shared network, block ports 8080 and 9100 with
+a firewall.
 [Limitations](#limitations) lists what is unfinished or unproven.
 
 ## Contents
@@ -36,7 +38,8 @@ has no login, so keep it on your own machine or behind something that does.
 - **Understand it:** [The idea](#the-idea-a-reorg-is-a-retroactive-upstream-correction) ·
   [Architecture](#architecture) · [Commit log](#the-commit-log) ·
   [Time travel](#time-travel--and-precisely-what-it-is-not) ·
-  [Reorg handling](#reorg-handling) · [Concurrency](#concurrency-control)
+  [Reorg handling](#reorg-handling) · [Concurrency](#concurrency-control) ·
+  [Setup and migrations](#how-setup-and-migrations-work)
 - **Look it up:** [HTTP API](#http-api) ·
   [Metrics](#metrics-two-processes-two-registries) ·
   [Limitations](#limitations) · [Where to look](#where-to-look) · [License](#license)
@@ -49,10 +52,12 @@ has no login, so keep it on your own machine or behind something that does.
 |---|---|
 | **Block** | A numbered batch of transactions. Base adds about five a second. |
 | **Swap** | One trade in the pool. Each becomes a row in `swap_events`. |
+| **Pool** | A contract holding two tokens that people trade against each other. |
 | **Reorg** | The chain replaces its newest blocks with different ones. |
 | **Canonical / orphaned** | A row on the current chain / a row a reorg withdrew. Orphaned rows are kept. |
 | **Unsafe → safe → finalized** | How sure the chain is about a block. Finalized blocks no longer change. |
 | **Commit log** | A numbered history of every change to the swap table. |
+| **View** | A price, volume or candle summary worked out from swaps. Not filled in yet, see [Limitations](#limitations) 6. |
 | **RPC endpoint** | The URL of a Base node, usually from a provider such as Alchemy. |
 
 There are two programs. The **indexer** follows the chain and writes to
@@ -100,14 +105,16 @@ set -a; source .env; set +a
 go run ./cmd/indexer
 ```
 
-It keeps running and prints `starting indexer`. For the first 15 to 20 minutes
+The first run downloads and builds dependencies, so it can be silent for a few
+minutes. Then it prints `starting indexer` and keeps running. For the first 15 to 20 minutes
 it also prints `confidence promotion skipped`; that is normal, because the
 chain has not yet confirmed the first block you stored.
 
-### 5. Start the API in a second terminal
+### 5. Start the API
+
+Open a second terminal in the same `LedgerLake` folder:
 
 ```bash
-cd LedgerLake
 set -a; source .env; set +a
 go run ./cmd/api
 ```
@@ -125,8 +132,12 @@ $ curl -s localhost:8080/tables/swap_events
 `row_count` grows as trades happen, usually within a minute.
 
 **To stop:** press Ctrl+C in both terminals, then run `docker compose stop`.
-Your data stays. The indexer resumes from its last block next time, one block at
-a time, so catching up after days or weeks offline takes a long time.
+Your data stays. Do not use `docker compose down -v`, which deletes it.
+
+**To start again:** repeat steps 3 to 5. The indexer continues from its last
+block, one block at a time, so catching up after days or weeks offline takes a
+long time. See [Start with an empty database](#start-with-an-empty-database) if
+you do not need the gap.
 
 ---
 
@@ -137,6 +148,10 @@ a time, so catching up after days or weeks offline takes a long time.
 ```bash
 curl -s localhost:8080/events
 ```
+
+The next two examples use block numbers from our own run. Replace them with a
+`block_number` from your `/events` output, or you will get an empty list or an
+error saying the result is over the row cap.
 
 **Ask with SQL:**
 
@@ -214,8 +229,8 @@ One test connects to live Base, and runs only if `TEST_BASE_WS_URL` and
 
 ## Configuration
 
-All configuration is environment variables; the only *application* config
-file is `.env.example`. (`docker-compose.yml`, `prometheus.yml`, `grafana/`
+All configuration is environment variables. `.env.example` lists every one; you
+edit your own copy, `.env`. (`docker-compose.yml`, `prometheus.yml`, `grafana/`
 and `deploy/k3s/` configure the infrastructure around the binaries, not the
 binaries themselves.)
 
@@ -247,15 +262,30 @@ than returning a different block's logs or none. It is also one block per
 |---|---|
 | `DATABASE_URL is required` or `BASE_WS_URL is required` | Run `set -a; source .env; set +a` in that terminal first. |
 | `bad handshake (HTTP status 401 Unauthorized)` | The RPC key in `.env` is wrong or still says `YOUR_KEY`. |
-| `failed to connect to user=ledger` | Postgres is not running. Run `./scripts/run_local.sh`. |
+| `failed to connect to` your database | Run `./scripts/run_local.sh`. If it still fails, check that no other Postgres is using port 5432. |
 | `database schema is missing a required migration` | Run `./scripts/migrate.sh`. |
 | `no running container named 'ledgerlake-postgres'` | Run `./scripts/run_local.sh`. |
 | `refusing database ... its name must end in _test` | Point `TEST_DATABASE_URL` at `ledger_test`. See [Run the tests](#run-the-tests). |
 | Port 5432 is already in use | Stop the other Postgres. Changing the port only in `docker-compose.yml` breaks `migrate.sh`, which connects from inside the container. |
 | Prometheus or Grafana did not start | Everything else still works. Retry with `docker compose up -d prometheus grafana`. |
 | No swaps after several minutes | Check that `Seconds since the last chain head` is low. If it is, the pool is quiet. |
-| Lag is large and falls slowly | The indexer is catching up one block at a time. If you do not need the gap, use a new, empty database. |
-| Indexer exits with `no verified common ancestor` | A reorg went deeper than `REORG_LOOKBACK`. Raise it in `.env` and restart. |
+| Lag is large and falls slowly | The indexer is catching up one block at a time. If you do not need the gap, [start with an empty database](#start-with-an-empty-database). |
+| Indexer exits with `no verified common ancestor` | A reorg went deeper than `REORG_LOOKBACK`. Raise it in `.env`, run `set -a; source .env; set +a` again, then start the indexer. |
+
+---
+
+### Start with an empty database
+
+This keeps the old data and starts collecting from the newest block. Stop both
+programs, then:
+
+```bash
+docker exec ledgerlake-postgres createdb -U ledger ledger_new
+```
+
+In `.env`, change the database name at the end of `DATABASE_URL` from `/ledger?` to
+`/ledger_new?`. Then, in each terminal, run `set -a; source .env; set +a`. Run
+`./scripts/migrate.sh` once, and start both programs again.
 
 ---
 
