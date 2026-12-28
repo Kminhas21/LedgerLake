@@ -17,7 +17,7 @@ import (
 const defaultReconnectDelay = 5 * time.Second
 
 // defaultHeadTimeout is how long a subscription may go without a head before
-// it counts as stalled. Base mines one every two seconds.
+// it counts as stalled. Base makes about five a second.
 const defaultHeadTimeout = 60 * time.Second
 
 // ReorgEvent describes a detected chain reorganization: the tip we thought
@@ -397,8 +397,8 @@ func (i *Ingestor) runOnce(ctx context.Context) error {
 // heads that stopped. The returned channel closes when in does; stop ends the
 // forwarding and returns once it has ended.
 //
-// shortcut: the queue is unbounded (about 250 bytes a head, roughly 10MB a day
-// at one head every two seconds), cap it if a backfill can outlast days of heads.
+// shortcut: the queue is unbounded (about 250 bytes a head, roughly 100MB a day
+// at five heads a second), cap it if a backfill can outlast days of heads.
 func (i *Ingestor) receiveHeads(in <-chan *Block) (heads <-chan *Block, stop func()) {
 	out, quit := make(chan *Block), make(chan struct{})
 	go func() {

@@ -36,7 +36,7 @@ type Indexer struct {
 // production passes it for both. Keeping them apart is what lets a test
 // drive the whole assembly against fakes.
 //
-// lookback <= 0 takes NewReorgDetector's 64-block default.
+// lookback <= 0 takes DefaultReorgLookback.
 func NewIndexer(s *store.Store, client RPCClient, fetcher BlockFetcher, poolAddr string, lookback int, logger *slog.Logger) *Indexer {
 	if logger == nil {
 		logger = slog.Default()

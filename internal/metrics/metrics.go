@@ -265,7 +265,7 @@ func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 // depthBucketBounds are the upper edges of every depth_bucket other than
 // the last, in ascending order, paired with the label DepthBucket returns
 // for a depth at or below that edge. The buckets are small and fixed by
-// design (six labels total, for the lifetime of this deployment) rather
+// design (seven labels total, for the lifetime of this deployment) rather
 // than one label per observed depth: reorg depth is a value this project
 // does not control (it is a fact about how far Base itself forked), and an
 // unbounded label is the textbook way a Prometheus series count grows
@@ -274,11 +274,12 @@ func NewIndexerMetrics(reg prometheus.Registerer) *IndexerMetrics {
 // The bucket edges themselves track this project's own reorg-handling
 // constants: 1 is the overwhelmingly common case (a one-block tip
 // replacement); 5 and 20 split the remaining "normal" range roughly by
-// order of magnitude; 64 is chain.NewReorgDetector's own default
-// maxLookback, so "21-64" is every reorg this indexer can still resolve
-// without operator intervention. Only resolved reorgs are counted: one past
-// the lookback halts the pipeline (ErrNoCommonAncestor) without counting, so
-// "65+" can only count when REORG_LOOKBACK is raised above 64.
+// order of magnitude; 64 was the default lookback until Base sped up, and
+// stays an edge so older data keeps its meaning; 640 is
+// chain.DefaultReorgLookback, the deepest reorg this indexer resolves without
+// operator intervention. Only resolved reorgs are counted: one past the
+// lookback halts the pipeline (ErrNoCommonAncestor) without counting, so
+// "641+" can only count when REORG_LOOKBACK is raised above 640.
 var depthBucketBounds = []struct {
 	upTo  int
 	label string
@@ -288,6 +289,7 @@ var depthBucketBounds = []struct {
 	{5, "2-5"},
 	{20, "6-20"},
 	{64, "21-64"},
+	{640, "65-640"},
 }
 
 // DepthBucket maps a reorg's depth to one of a small, fixed set of label
@@ -301,7 +303,7 @@ func DepthBucket(depth int) string {
 			return b.label
 		}
 	}
-	return "65+"
+	return "641+"
 }
 
 // commitLogSizeDesc describes the commit_log_size gauge RegisterCommitLogSize

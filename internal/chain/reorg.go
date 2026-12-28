@@ -38,6 +38,14 @@ var (
 // loop for as many round trips as the lookback allows.
 const defaultFetchTimeout = 5 * time.Second
 
+// DefaultReorgLookback is how many blocks of history a ReorgDetector keeps when
+// the caller does not choose. The number that matters is the time it covers:
+// about 2 minutes at Base's measured rate of about five blocks a second
+// (December 2026). It has to exceed the distance from the tip to the node's
+// "safe" head, below which the node does not expect a reorg; that was measured
+// at 86 and 222 blocks. If Base's block rate changes, revisit it.
+const DefaultReorgLookback = 640
+
 // BlockFetcher is the minimal capability ReorgDetector needs beyond its
 // own in-memory ring: the ability to ask the chain for a specific block,
 // *by hash*.
@@ -86,12 +94,10 @@ var nowFunc = time.Now
 
 // NewReorgDetector creates a detector that keeps the last maxLookback
 // blocks in memory and uses fetcher to walk the new fork when the ring
-// alone isn't enough. maxLookback <= 0 falls back to 64 blocks, which is
-// generous for Base: reorgs on an L2 that anchors to Ethereum are not
-// expected to run anywhere near that deep.
+// alone isn't enough. maxLookback <= 0 falls back to DefaultReorgLookback.
 func NewReorgDetector(fetcher BlockFetcher, maxLookback int) *ReorgDetector {
 	if maxLookback <= 0 {
-		maxLookback = 64
+		maxLookback = DefaultReorgLookback
 	}
 	return &ReorgDetector{
 		knownBlocks:  make(map[uint64]*Block),
